@@ -1,0 +1,291 @@
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const { registerTsLoader } = require('./_ts-loader.cjs');
+
+registerTsLoader();
+
+const { StoryCrownAiGateway } = require('../lib/storycrown/ai/gateway.ts');
+const { GeminiProviderAdapter } = require('../lib/storycrown/ai/adapters/gemini.ts');
+const { InMemoryAiTelemetryStore } = require('../lib/storycrown/ai/usage-meter.ts');
+const { calculateCostUsd, compareModelCosts } = require('../lib/storycrown/ai/pricing.ts');
+const { StoryCrownAiError } = require('../lib/storycrown/ai/types.ts');
+
+const samplePdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37]);
+
+function validExtractedJson() {
+  return JSON.stringify({
+    title: 'Registration Form',
+    description: 'Community signup',
+    sourceLanguage: 'sw',
+    textDirection: 'ltr',
+    sections: [{ heading: 'Taarifa Binafsi', instruction: 'Jaza kwa uangalifu', pageNumber: 1 }],
+    fields: [
+      {
+        label: 'Jina Kamili',
+        fieldType: 'short_text',
+        placeholder: 'Andika jina lako',
+        required: true,
+        options: null,
+        confidence: 0.99,
+        sectionIndex: 0,
+        pageNumber: 1,
+        sourceText: 'Jina Kamili:',
+        boundingBox: { x: 0.1, y: 0.2, width: 0.6, height: 0.05 },
+      },
+      {
+        label: 'Tarehe ya Kuzaliwa',
+        fieldType: 'date',
+        placeholder: '',
+        required: false,
+        options: null,
+        confidence: 0.52,
+        sectionIndex: 0,
+        pageNumber: 1,
+        sourceText: 'Tarehe ya Kuzaliwa:',
+        boundingBox: { x: 0.1, y: 0.3, width: 0.4, height: 0.05 },
+      },
+    ],
+    tables: [],
+  });
+}
+
+test('Gemini adapter sends API key only via header, parses usageMetadata, and routes standard vs complex models', async () => {
+  let capturedUrl = '';
+  let capturedHeaders = {};
+  const fakeFetch = async (url, init) => {
+    capturedUrl = String(url);
+    capturedHeaders = init.headers;
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          modelVersion: 'gemini-2.5-flash-001',
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: { parts: [{ text: validExtractedJson() }] },
+            },
+          ],
+          usageMetadata: {
+            promptTokenCount: 2000,
+            candidatesTokenCount: 500,
+            totalTokenCount: 2500,
+          },
+        };
+      },
+    };
+  };
+
+  const store = new InMemoryAiTelemetryStore();
+  const gemini = new GeminiProviderAdapter({ apiKey: 'test-secret-key', fetchImpl: fakeFetch });
+  const gateway = new StoryCrownAiGateway({ adapters: [gemini], telemetryStore: store });
+
+  const result = await gateway.extractDocument(
+    { files: [{ bytes: samplePdfBytes, mimeType: 'application/pdf' }], pageCount: 1 },
+    { userId: 'user-1', organizationId: 'org-1', product: 'paper2flow', documentId: 'doc-1' },
+  );
+
+  assert.doesNotMatch(capturedUrl, /test-secret-key/, 'API key must NEVER appear in request URL');
+  assert.equal(capturedHeaders['x-goog-api-key'], 'test-secret-key');
+  assert.match(capturedUrl, /models\/gemini-2\.5-flash:generateContent/);
+
+  assert.equal(result.data.schemaVersion, '1.0');
+  assert.equal(result.data.document.sourceLanguage, 'sw');
+  assert.equal(result.data.sections.length, 1);
+  assert.equal(result.data.fields[0].source.boundingBox.x, 0.1);
+  assert.equal(result.data.confidence.autoAcceptEligibleCount, 1);
+  assert.equal(result.data.confidence.highRiskCount, 1);
+
+  // Verify full §4 telemetry recording
+  assert.equal(store.records.length, 1);
+  assert.equal(result.telemetry.provider, 'gemini');
+  assert.equal(result.telemetry.model, 'gemini-2.5-flash');
+  assert.equal(result.telemetry.inputTokens, 2000);
+  assert.equal(result.telemetry.outputTokens, 500);
+  assert.equal(result.telemetry.estimatedCostUsd, calculateCostUsd('gemini-2.5-flash', 2000, 500));
+  assert.equal(result.telemetry.success, true);
+
+  // Multi-page complex document escalates to gemini-2.5-pro automatically
+  await gateway.extractDocument(
+    { files: [{ bytes: samplePdfBytes, mimeType: 'application/pdf' }], pageCount: 6 },
+    { userId: 'user-1', organizationId: 'org-1', product: 'paper2flow', documentId: 'doc-1' },
+  );
+  assert.match(capturedUrl, /models\/gemini-2\.5-pro:generateContent/);
+
+  const docUsage = await store.getDocumentUsage('doc-1');
+  assert.equal(docUsage.operations, 2);
+  assert.equal(docUsage.totalInputTokens, 4000);
+});
+
+test('falls back automatically from Gemini to OpenAI on retryable provider outage', async () => {
+  const failingGemini = {
+    id: 'gemini',
+    isConfigured: () => true,
+    defaultModelFor: () => 'gemini-2.5-flash',
+    async executeJsonTask() {
+      throw new StoryCrownAiError('PROVIDER_UNAVAILABLE', { provider: 'gemini', retryable: true });
+    },
+  };
+
+  const healthyOpenAi = {
+    id: 'openai',
+    isConfigured: () => true,
+    defaultModelFor: () => 'gpt-4o',
+    async executeJsonTask(req) {
+      return {
+        rawText: validExtractedJson(),
+        usage: { inputTokens: 1800, outputTokens: 450, totalTokens: 2250, estimated: false },
+        provider: 'openai',
+        model: req.model,
+      };
+    },
+  };
+
+  const store = new InMemoryAiTelemetryStore();
+  const gateway = new StoryCrownAiGateway({
+    adapters: [failingGemini, healthyOpenAi],
+    telemetryStore: store,
+    defaultProvider: 'gemini',
+  });
+
+  const result = await gateway.extractDocument(
+    { files: [{ bytes: samplePdfBytes, mimeType: 'application/pdf' }] },
+    { userId: 'user-2', product: 'paper2flow', documentId: 'doc-fallback' },
+  );
+
+  assert.equal(result.telemetry.provider, 'openai');
+  assert.equal(result.telemetry.model, 'gpt-4o');
+  assert.ok(result.telemetry.retries >= 2, 'should record retries across primary and fallback');
+  assert.equal(result.data.fields.length, 2);
+});
+
+test('stops immediately on non-retryable REFUSED without fallback and records failure telemetry', async () => {
+  let fallbackCalled = false;
+  const refusingGemini = {
+    id: 'gemini',
+    isConfigured: () => true,
+    defaultModelFor: () => 'gemini-2.5-flash',
+    async executeJsonTask() {
+      throw new StoryCrownAiError('REFUSED', { provider: 'gemini', retryable: false });
+    },
+  };
+  const fallbackAdapter = {
+    id: 'openai',
+    isConfigured: () => true,
+    defaultModelFor: () => 'gpt-4o',
+    async executeJsonTask() {
+      fallbackCalled = true;
+      return { rawText: validExtractedJson(), usage: null, provider: 'openai', model: 'gpt-4o' };
+    },
+  };
+
+  const store = new InMemoryAiTelemetryStore();
+  const gateway = new StoryCrownAiGateway({
+    adapters: [refusingGemini, fallbackAdapter],
+    telemetryStore: store,
+  });
+
+  await assert.rejects(
+    () =>
+      gateway.extractDocument(
+        { files: [{ bytes: samplePdfBytes, mimeType: 'application/pdf' }] },
+        { userId: 'user-3', product: 'paper2flow', documentId: 'doc-refused' },
+      ),
+    (err) => err instanceof StoryCrownAiError && err.category === 'REFUSED',
+  );
+
+  assert.equal(fallbackCalled, false);
+  assert.equal(store.records.length, 1);
+  assert.equal(store.records[0].success, false);
+  assert.equal(store.records[0].errorCategory, 'REFUSED');
+});
+
+test('enforces authentication, quotas, and abnormal burst detection before invoking provider', async () => {
+  let providerCalls = 0;
+  const adapter = {
+    id: 'gemini',
+    isConfigured: () => true,
+    defaultModelFor: () => 'gemini-2.5-flash',
+    async executeJsonTask(req) {
+      providerCalls += 1;
+      return {
+        rawText: JSON.stringify({ translations: { applicant_name: 'Nom du demandeur' } }),
+        usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150, estimated: false },
+        provider: 'gemini',
+        model: req.model,
+      };
+    },
+  };
+
+  const store = new InMemoryAiTelemetryStore();
+  store.setQuotaPolicy('user:limited-user', {
+    dailyMaxOperations: 1,
+    monthlyMaxOperations: 10,
+    dailyMaxCostUsd: 5,
+    monthlyMaxCostUsd: 50,
+    burstWindowMinutes: 10,
+    burstMaxOperations: 5,
+  });
+  store.setQuotaPolicy('user:burst-user', {
+    dailyMaxOperations: 100,
+    monthlyMaxOperations: 1000,
+    dailyMaxCostUsd: 50,
+    monthlyMaxCostUsd: 500,
+    burstWindowMinutes: 10,
+    burstMaxOperations: 1,
+  });
+
+  const gateway = new StoryCrownAiGateway({ adapters: [adapter], telemetryStore: store });
+
+  // 1. Missing userId -> UNAUTHORIZED
+  await assert.rejects(
+    () =>
+      gateway.translateContent(
+        { sourceLanguage: 'en', targetLanguage: 'fr', entries: { applicant_name: 'Applicant Name' } },
+        { userId: '', product: 'paper2flow' },
+      ),
+    (err) => err instanceof StoryCrownAiError && err.category === 'UNAUTHORIZED',
+  );
+
+  // 2. First call for limited-user succeeds
+  const translated = await gateway.translateContent(
+    { sourceLanguage: 'en', targetLanguage: 'fr', entries: { applicant_name: 'Applicant Name' } },
+    { userId: 'limited-user', product: 'paper2flow' },
+  );
+  assert.equal(translated.data.translations.applicant_name, 'Nom du demandeur');
+  assert.equal(providerCalls, 1);
+
+  // 3. Second call for limited-user hits QUOTA_EXCEEDED without calling provider
+  await assert.rejects(
+    () =>
+      gateway.translateContent(
+        { sourceLanguage: 'en', targetLanguage: 'fr', entries: { applicant_name: 'Applicant Name' } },
+        { userId: 'limited-user', product: 'paper2flow' },
+      ),
+    (err) => err instanceof StoryCrownAiError && err.category === 'QUOTA_EXCEEDED',
+  );
+  assert.equal(providerCalls, 1);
+
+  // 4. Burst user triggers ABNORMAL_USAGE on 2nd call
+  await gateway.translateContent(
+    { sourceLanguage: 'en', targetLanguage: 'fr', entries: { applicant_name: 'Applicant Name' } },
+    { userId: 'burst-user', product: 'paper2flow' },
+  );
+  await assert.rejects(
+    () =>
+      gateway.translateContent(
+        { sourceLanguage: 'en', targetLanguage: 'fr', entries: { applicant_name: 'Applicant Name' } },
+        { userId: 'burst-user', product: 'paper2flow' },
+      ),
+    (err) => err instanceof StoryCrownAiError && err.category === 'ABNORMAL_USAGE',
+  );
+});
+
+test('compares provider/model costs accurately for cost visibility', () => {
+  const comparison = compareModelCosts(10_000, 2_000);
+  const flash = comparison.find((c) => c.model === 'gemini-2.5-flash');
+  const gpt4o = comparison.find((c) => c.model === 'gpt-4o');
+  assert.ok(flash && gpt4o);
+  assert.ok(flash.estimatedCostUsd < gpt4o.estimatedCostUsd, 'Gemini 2.5 Flash should be cheaper than GPT-4o');
+});

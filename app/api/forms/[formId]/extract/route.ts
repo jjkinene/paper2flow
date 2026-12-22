@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createSupabaseServerClient } from '@/lib/supabase/server';
-import { runExtractionPipeline } from '@/lib/extraction/pipeline';
+import { executeFormDocumentJob } from '@/lib/paper2flow/jobs/supabase-runner';
 
 // The route needs enough time to finish extraction and store a failure status.
 // Deploying platforms must also permit this function duration.
@@ -12,13 +12,17 @@ export async function POST(
   { params }: { params: { formId: string } },
 ) {
   const supabase = createSupabaseServerClient();
-  const { data: { user }, error: authError } = await supabase.auth.getUser();
+  const {
+    data: { user },
+    error: authError,
+  } = await supabase.auth.getUser();
   if (authError || !user) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
-  // Atomically claim a newly uploaded form. Only the first request transitions
-  // draft → processing; later tabs or retries will not duplicate AI charges.
+  // Atomically claim a newly uploaded (or safely requeued) draft form.
+  // Only the first request transitions draft -> processing so multiple tabs
+  // or StrictMode effects never trigger duplicate AI charges.
   const { data: claimed, error: claimError } = await supabase
     .from('forms')
     .update({ status: 'processing', error_message: null, updated_at: new Date().toISOString() })
@@ -34,7 +38,8 @@ export async function POST(
   }
 
   if (!claimed) {
-    const { data: form } = await supabase.from('forms')
+    const { data: form } = await supabase
+      .from('forms')
       .select('status')
       .eq('id', params.formId)
       .eq('owner_id', user.id)
@@ -45,11 +50,16 @@ export async function POST(
   }
 
   try {
-    await runExtractionPipeline(params.formId);
-    return NextResponse.json({ status: 'ready' });
+    const outcome = await executeFormDocumentJob(params.formId, user.id);
+    return NextResponse.json({
+      status: 'ready',
+      jobId: outcome.job.id,
+      jobState: outcome.job.status,
+      progress: outcome.job.progress,
+    });
   } catch (error) {
-    // runExtractionPipeline records `failed` and the error in Supabase.
-    console.error('Paper2Flow extraction error:', error);
+    // DocumentJobRunner records `failed`, error category, and safe message in Supabase.
+    console.error('Paper2Flow document job error:', error instanceof Error ? error.name : 'unknown');
     return NextResponse.json(
       { error: 'Extraction failed. Please check the status screen for details.' },
       { status: 500 },

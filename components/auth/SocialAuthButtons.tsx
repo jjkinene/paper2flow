@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { usePathname } from 'next/navigation';
 import { createSupabaseBrowserClient } from '@/lib/supabase/client';
+import { buildAuthCallbackUrl, resolveCanonicalAuthOrigin } from '@/lib/auth/origin';
 
 type SocialProvider = 'google' | 'azure' | 'facebook';
 
@@ -24,10 +25,11 @@ export default function SocialAuthButtons() {
     setActiveProvider(provider);
     try {
       const supabase = createSupabaseBrowserClient();
+      const origin = resolveCanonicalAuthOrigin({ browserOrigin: window.location.origin });
       const { error: authError } = await supabase.auth.signInWithOAuth({
         provider,
         options: {
-          redirectTo: `${window.location.origin}/auth/callback?next=${encodeURIComponent(pathname === '/signup' ? '/signup' : '/admin')}`,
+          redirectTo: buildAuthCallbackUrl(origin, pathname === '/signup' ? '/signup' : '/admin'),
           ...(provider === 'azure' ? { scopes: 'email' } : {}),
         },
       });

@@ -14,11 +14,27 @@ interface StatusResponse {
   status: Status;
   fieldCount?: number;
   error?: string | null;
+  jobId?: string | null;
+  jobState?: string;
+  progress?: number;
+  stageLabel?: string;
+  attemptCount?: number;
+  maxAttempts?: number;
+  canRetry?: boolean;
+  errorCategory?: string | null;
 }
 
 export default function ExtractionStatus({ formId }: ExtractionStatusProps) {
   const [status, setStatus] = useState<Status>('pending');
+  const [progress, setProgress] = useState<number>(5);
+  const [stageLabel, setStageLabel] = useState<string>('Queued for processing');
+  const [attemptCount, setAttemptCount] = useState<number>(0);
+  const [maxAttempts, setMaxAttempts] = useState<number>(3);
+  const [canRetry, setCanRetry] = useState<boolean>(false);
+  const [errorCategory, setErrorCategory] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState<boolean>(false);
+  const [runKey, setRunKey] = useState<number>(0);
   const router = useRouter();
 
   useEffect(() => {
@@ -30,6 +46,7 @@ export default function ExtractionStatus({ formId }: ExtractionStatusProps) {
         const response = await fetch(`/api/forms/${formId}/status`, {
           method: 'GET',
           headers: { 'Content-Type': 'application/json' },
+          cache: 'no-store',
         });
 
         if (!response.ok) {
@@ -42,15 +59,21 @@ export default function ExtractionStatus({ formId }: ExtractionStatusProps) {
         if (!isActive) return;
 
         setStatus(data.status);
-        if (data.status === 'failed') setError(data.error || 'Extraction failed. Try uploading the document again.');
+        if (typeof data.progress === 'number') setProgress(data.progress);
+        if (data.stageLabel) setStageLabel(data.stageLabel);
+        if (typeof data.attemptCount === 'number') setAttemptCount(data.attemptCount);
+        if (typeof data.maxAttempts === 'number') setMaxAttempts(data.maxAttempts);
+        if (typeof data.canRetry === 'boolean') setCanRetry(data.canRetry);
+        if (data.errorCategory !== undefined) setErrorCategory(data.errorCategory ?? null);
 
-        // Handle terminal states
+        if (data.status === 'failed') {
+          setError(data.error || 'Extraction failed. Try retrying or uploading a clearer document.');
+        }
+
         if (data.status === 'ready') {
-          // Stop polling and redirect to review page
           if (intervalId) clearInterval(intervalId);
           router.push(`/admin/forms/${formId}/review`);
         } else if (data.status === 'failed') {
-          // Stop polling on failure
           if (intervalId) clearInterval(intervalId);
         }
       } catch (err) {
@@ -60,9 +83,6 @@ export default function ExtractionStatus({ formId }: ExtractionStatusProps) {
       }
     }
 
-    // Start extraction independently from the upload server action.
-    // The API atomically claims draft forms, so StrictMode/multiple tabs
-    // cannot start duplicate OpenAI requests.
     async function startExtraction() {
       try {
         await fetch(`/api/forms/${formId}/extract`, {
@@ -71,24 +91,49 @@ export default function ExtractionStatus({ formId }: ExtractionStatusProps) {
         });
         if (isActive) void pollStatus();
       } catch (cause) {
-        // Polling remains authoritative: the database may still be processing.
         console.error('Extraction start request failed:', cause);
       }
     }
+
     void startExtraction();
-
-    // Initial poll
     void pollStatus();
+    intervalId = setInterval(() => {
+      void pollStatus();
+    }, 2000);
 
-    // Set up polling every 2 seconds
-    intervalId = setInterval(() => { void pollStatus(); }, 2000);
-
-    // Cleanup on unmount
     return () => {
       isActive = false;
       if (intervalId) clearInterval(intervalId);
     };
-  }, [formId, router]);
+  }, [formId, router, runKey]);
+
+  async function handleRetry() {
+    setRetrying(true);
+    setError(null);
+    try {
+      const response = await fetch(`/api/forms/${formId}/retry`, {
+        method: 'POST',
+        cache: 'no-store',
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        setError(payload.error || 'Could not requeue processing job.');
+        setCanRetry(false);
+        setRetrying(false);
+        return;
+      }
+      setStatus('pending');
+      setProgress(5);
+      setStageLabel('Queued for retry…');
+      setCanRetry(false);
+      setErrorCategory(null);
+      setRetrying(false);
+      setRunKey((k) => k + 1);
+    } catch {
+      setError('Could not reach the server to retry processing.');
+      setRetrying(false);
+    }
+  }
 
   // Failed state
   if (status === 'failed') {
@@ -110,13 +155,32 @@ export default function ExtractionStatus({ formId }: ExtractionStatusProps) {
           />
         </svg>
         <h2 className="mb-2 text-lg font-semibold text-red-900">Extraction Failed</h2>
-        <p className="mb-6 text-sm text-red-700">{error || "We couldn't extract the form structure. Try a clear PDF, JPG, or PNG."}</p>
-        <Link
-          href="/admin/upload"
-          className="rounded-lg bg-red-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-red-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
-        >
-          Upload a Different Document
-        </Link>
+        <p className="mb-3 max-w-md text-sm text-red-700">
+          {error || "We couldn't extract the form structure. Try a clear PDF, JPG, PNG, or WebP."}
+        </p>
+        {errorCategory && (
+          <p className="mb-5 text-xs font-medium text-red-800">
+            Category: {errorCategory} · Attempt {attemptCount} of {maxAttempts}
+          </p>
+        )}
+        <div className="flex flex-wrap items-center justify-center gap-3">
+          {canRetry && (
+            <button
+              type="button"
+              onClick={handleRetry}
+              disabled={retrying}
+              className="rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-indigo-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-50"
+            >
+              {retrying ? 'Requeuing…' : 'Retry Processing'}
+            </button>
+          )}
+          <Link
+            href="/admin/upload"
+            className="rounded-lg bg-red-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-red-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
+          >
+            Upload a Different Document
+          </Link>
+        </div>
       </div>
     );
   }
@@ -152,14 +216,13 @@ export default function ExtractionStatus({ formId }: ExtractionStatusProps) {
     );
   }
 
-  // Processing state (pending or processing)
+  // Processing state (queued, validating, normalizing, extracting, validating_result)
   return (
     <div className="flex flex-col items-center justify-center rounded-xl border-2 border-indigo-200 bg-indigo-50 px-6 py-12 text-center">
-      {/* Spinner */}
       <div
         role="status"
         aria-live="polite"
-        aria-label="Extracting form structure from document"
+        aria-label={stageLabel}
         className="mb-4"
       >
         <svg
@@ -185,12 +248,26 @@ export default function ExtractionStatus({ formId }: ExtractionStatusProps) {
         </svg>
       </div>
 
-      <h2 className="mb-2 text-lg font-semibold text-indigo-900">
-        {status === 'pending' ? 'Starting extraction…' : 'Extracting form structure…'}
-      </h2>
-      <p className="text-sm text-indigo-700">
-        We're analyzing your document and detecting fields. This usually takes 30–60 seconds.
+      <h2 className="mb-2 text-lg font-semibold text-indigo-900">{stageLabel}</h2>
+      <p className="mb-5 text-sm text-indigo-700">
+        We&apos;re validating, normalizing, and extracting fields from your document. This usually takes 20–60 seconds.
       </p>
+
+      {/* Durable job progress bar */}
+      <div className="w-full max-w-sm space-y-1.5">
+        <div className="h-2 w-full overflow-hidden rounded-full bg-indigo-200">
+          <div
+            className="h-2 rounded-full bg-indigo-600 transition-all duration-500"
+            style={{ width: `${Math.max(5, Math.min(100, progress))}%` }}
+          />
+        </div>
+        <div className="flex justify-between text-xs font-medium text-indigo-800">
+          <span>
+            {attemptCount > 0 ? `Attempt ${attemptCount} of ${maxAttempts}` : 'Starting job'}
+          </span>
+          <span>{progress}%</span>
+        </div>
+      </div>
     </div>
   );
 }
