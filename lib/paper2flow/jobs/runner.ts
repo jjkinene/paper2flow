@@ -92,6 +92,7 @@ function classifyFailure(error: unknown): {
   category: string;
   userMessage: string;
   retryable: boolean;
+  diagnostic?: Record<string, unknown>;
 } {
   if (error instanceof IngestionValidationError) {
     return {
@@ -105,6 +106,11 @@ function classifyFailure(error: unknown): {
       category: error.category,
       userMessage: error.message,
       retryable: error.retryable && isRetryableJobErrorCategory(error.category),
+      diagnostic: {
+        provider: error.provider ?? null,
+        model: error.model ?? null,
+        ...(error.diagnostic ?? {}),
+      },
     };
   }
   if (error instanceof ExtractionError) {
@@ -285,6 +291,9 @@ export class DocumentJobRunner {
         errorMessage: failure.userMessage,
         canRetry,
         nextRetryAt,
+        resultMetadata: failure.diagnostic
+          ? { lastErrorDiagnostic: failure.diagnostic }
+          : undefined,
       });
 
       await this.deps.formBridge.markFormStatus(claimed.formId, 'failed', failure.userMessage);

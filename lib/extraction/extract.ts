@@ -48,6 +48,7 @@ function mapAiErrorToExtractionError(error: unknown): ExtractionError {
       case 'UNAUTHORIZED':
       case 'TIMEOUT':
       case 'RATE_LIMITED':
+      case 'MODEL_UNAVAILABLE':
       case 'PROVIDER_UNAVAILABLE':
       case 'CONFIGURATION_ERROR':
       case 'INTERNAL_ERROR':

@@ -5,7 +5,7 @@ const { registerTsLoader } = require('./_ts-loader.cjs');
 registerTsLoader();
 
 const { StoryCrownAiGateway } = require('../lib/storycrown/ai/gateway.ts');
-const { GeminiProviderAdapter } = require('../lib/storycrown/ai/adapters/gemini.ts');
+const { GeminiProviderAdapter, selectRankedGeminiModels } = require('../lib/storycrown/ai/adapters/gemini.ts');
 const { InMemoryAiTelemetryStore } = require('../lib/storycrown/ai/usage-meter.ts');
 const { calculateCostUsd, compareModelCosts } = require('../lib/storycrown/ai/pricing.ts');
 const { StoryCrownAiError } = require('../lib/storycrown/ai/types.ts');
@@ -78,7 +78,11 @@ test('Gemini adapter sends API key only via header, parses usageMetadata, and ro
   };
 
   const store = new InMemoryAiTelemetryStore();
-  const gemini = new GeminiProviderAdapter({ apiKey: 'test-secret-key', fetchImpl: fakeFetch });
+  const gemini = new GeminiProviderAdapter({
+    apiKey: 'test-secret-key',
+    enableModelDiscovery: false,
+    fetchImpl: fakeFetch,
+  });
   const gateway = new StoryCrownAiGateway({ adapters: [gemini], telemetryStore: store });
 
   const result = await gateway.extractDocument(
@@ -288,4 +292,121 @@ test('compares provider/model costs accurately for cost visibility', () => {
   const gpt4o = comparison.find((c) => c.model === 'gpt-4o');
   assert.ok(flash && gpt4o);
   assert.ok(flash.estimatedCostUsd < gpt4o.estimatedCostUsd, 'Gemini 2.5 Flash should be cheaper than GPT-4o');
+});
+
+test('Gemini adapter discovers live project models, cascades on 404/schema errors, and never retries bad keys blindly', async () => {
+  const ranked = selectRankedGeminiModels(
+    [
+      'models/embedding-001',
+      'models/gemini-2.0-flash',
+      'models/gemini-3.8-flash',
+      'models/gemini-3.5-flash-lite',
+      'models/imagen-3.0-generate-001',
+    ],
+    'complex',
+    'gemini-2.5-pro',
+    'gemini-2.5-flash',
+  );
+  assert.equal(ranked[0], 'gemini-3.8-flash');
+  assert.ok(!ranked.includes('embedding-001'));
+  assert.ok(!ranked.includes('imagen-3.0-generate-001'));
+
+  // End-to-end discovery + 404 cascade + schema param retry
+  const calls = [];
+  const fakeFetch = async (url, init) => {
+    const u = String(url);
+    calls.push({ method: init.method, url: u, body: init.body ? JSON.parse(init.body) : null });
+
+    if (init.method === 'GET' && u.includes('/models?')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            models: [
+              { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/gemini-3.5-flash-lite', supportedGenerationMethods: ['generateContent'] },
+            ],
+          };
+        },
+      };
+    }
+
+    // First model returns 404 NOT_FOUND -> must cascade immediately to second live model
+    if (u.includes('models/gemini-3.8-flash:generateContent')) {
+      return {
+        ok: false,
+        status: 404,
+        async json() {
+          return { error: { code: 404, status: 'NOT_FOUND', message: 'Model not found' } };
+        },
+      };
+    }
+
+    // Second model rejects responseJsonSchema once -> adapter retries without schema param and succeeds
+    if (u.includes('models/gemini-3.5-flash-lite:generateContent')) {
+      const parsedBody = JSON.parse(init.body);
+      if (parsedBody.generationConfig.responseJsonSchema) {
+        return {
+          ok: false,
+          status: 400,
+          async json() {
+            return {
+              error: {
+                code: 400,
+                status: 'INVALID_ARGUMENT',
+                message: 'Unknown name "responseJsonSchema" at generation_config',
+              },
+            };
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            modelVersion: 'gemini-3.5-flash-lite-001',
+            candidates: [{ finishReason: 'STOP', content: { parts: [{ text: validExtractedJson() }] } }],
+            usageMetadata: { promptTokenCount: 1500, candidatesTokenCount: 350, totalTokenCount: 1850 },
+          };
+        },
+      };
+    }
+
+    throw new Error(`Unexpected fetch URL: ${u}`);
+  };
+
+  const store = new InMemoryAiTelemetryStore();
+  const gemini = new GeminiProviderAdapter({ apiKey: 'live-key', fetchImpl: fakeFetch });
+  const gateway = new StoryCrownAiGateway({ adapters: [gemini], telemetryStore: store });
+
+  const result = await gateway.extractDocument(
+    { files: [{ bytes: samplePdfBytes, mimeType: 'application/pdf' }], pageCount: 5 },
+    { userId: 'user-discovery', product: 'paper2flow', documentId: 'doc-discovery' },
+  );
+
+  assert.equal(result.telemetry.provider, 'gemini');
+  assert.equal(result.telemetry.model, 'gemini-3.5-flash-lite');
+  assert.equal(result.data.fields.length, 2);
+
+  // Permanent 403 / API_KEY_INVALID must NOT retry blindly and must classify as CONFIGURATION_ERROR (retryable=false)
+  const badKeyFetch = async () => ({
+    ok: false,
+    status: 403,
+    async json() {
+      return { error: { code: 403, status: 'PERMISSION_DENIED', message: 'API key not valid', details: [{ reason: 'API_KEY_INVALID' }] } };
+    },
+  });
+  const badGemini = new GeminiProviderAdapter({ apiKey: 'bad-key', fetchImpl: badKeyFetch });
+  const badGateway = new StoryCrownAiGateway({ adapters: [badGemini], telemetryStore: store });
+
+  await assert.rejects(
+    () =>
+      badGateway.extractDocument(
+        { files: [{ bytes: samplePdfBytes, mimeType: 'application/pdf' }] },
+        { userId: 'user-badkey', product: 'paper2flow', documentId: 'doc-badkey' },
+      ),
+    (err) => err instanceof StoryCrownAiError && err.category === 'CONFIGURATION_ERROR' && err.retryable === false,
+  );
 });

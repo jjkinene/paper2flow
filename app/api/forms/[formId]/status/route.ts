@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createSupabaseServerClient } from '@/lib/supabase/server';
 import { createSupabaseDocumentJobStore } from '@/lib/paper2flow/jobs/supabase-runner';
-import { JOB_STATE_LABELS, isActiveJobState } from '@/lib/paper2flow/jobs/types';
+import { JOB_STATE_LABELS, isActiveJobState, isRetryableJobErrorCategory } from '@/lib/paper2flow/jobs/types';
 
 type DbStatus = 'draft' | 'processing' | 'review' | 'failed' | 'published' | 'unpublished';
 type ApiStatus = 'pending' | 'processing' | 'ready' | 'failed';
@@ -113,7 +113,9 @@ export async function GET(
         stageLabel: JOB_STATE_LABELS[latestJob.status],
         attemptCount: latestJob.attemptCount,
         maxAttempts: latestJob.maxAttempts,
-        canRetry: latestJob.canRetry && latestJob.attemptCount < latestJob.maxAttempts,
+        canRetry:
+          (latestJob.canRetry || isRetryableJobErrorCategory(latestJob.errorCategory)) &&
+          latestJob.attemptCount < latestJob.maxAttempts,
         errorCategory: latestJob.errorCategory,
       }
     : {

@@ -29,6 +29,12 @@ export const DEFAULT_MODEL_PRICING: Readonly<Record<string, ModelPricingRate>> =
     inputPerMillionUsd: 0.30,
     outputPerMillionUsd: 2.50,
   },
+  'gemini-2.5-flash-lite': {
+    provider: 'gemini',
+    model: 'gemini-2.5-flash-lite',
+    inputPerMillionUsd: 0.10,
+    outputPerMillionUsd: 0.40,
+  },
   'gemini-2.5-pro': {
     provider: 'gemini',
     model: 'gemini-2.5-pro',
@@ -40,6 +46,12 @@ export const DEFAULT_MODEL_PRICING: Readonly<Record<string, ModelPricingRate>> =
     model: 'gemini-2.0-flash',
     inputPerMillionUsd: 0.10,
     outputPerMillionUsd: 0.40,
+  },
+  'gemini-3': {
+    provider: 'gemini',
+    model: 'gemini-3',
+    inputPerMillionUsd: 0.50,
+    outputPerMillionUsd: 3.00,
   },
   'gpt-4o': {
     provider: 'openai',
@@ -67,11 +79,15 @@ export function getModelPricingRate(
   catalog: Readonly<Record<string, ModelPricingRate>> = DEFAULT_MODEL_PRICING,
 ): ModelPricingRate {
   if (catalog[model]) return catalog[model];
-  // Match versioned snapshots like `gpt-4o-2024-08-06` or `gemini-2.5-flash-preview-...`
   const prefixMatch = Object.keys(catalog)
     .sort((a, b) => b.length - a.length)
     .find((key) => model.startsWith(key));
   if (prefixMatch) return catalog[prefixMatch];
+  if (model.startsWith('gemini-')) {
+    return model.includes('pro')
+      ? { provider: 'gemini', model, inputPerMillionUsd: 1.25, outputPerMillionUsd: 10.00 }
+      : { provider: 'gemini', model, inputPerMillionUsd: 0.30, outputPerMillionUsd: 2.50 };
+  }
   return { ...FALLBACK_RATE, model };
 }
 
@@ -115,7 +131,6 @@ export function estimateRequestTokens(params: {
       );
       mediaTokens += estimatedPages * 1_500;
     } else {
-      // Standard vision image token budget
       mediaTokens += 1_200;
     }
   }

@@ -6,7 +6,7 @@ import type { SupabaseTelemetryClient } from '@/lib/storycrown/ai/usage-meter';
 import type { DraftField, DraftSchema } from '@/lib/extraction/schema';
 import { SupabaseDocumentJobStore } from './store';
 import { DocumentJobRunner, type JobRunOutcome } from './runner';
-import { isActiveJobState, type DocumentJobRecord } from './types';
+import { isActiveJobState, isRetryableJobErrorCategory, type DocumentJobRecord } from './types';
 
 export function createSupabaseDocumentJobStore(): SupabaseDocumentJobStore {
   return new SupabaseDocumentJobStore(() => createSupabaseServiceClient());
@@ -163,7 +163,8 @@ export async function requeueFormDocumentJob(
     if (latest.status !== 'failed') {
       return { requeued: false, job: latest, reason: 'Job is not in a failed state.' };
     }
-    if (!latest.canRetry || latest.attemptCount >= latest.maxAttempts) {
+    const retryEligible = latest.canRetry || isRetryableJobErrorCategory(latest.errorCategory);
+    if (!retryEligible || latest.attemptCount >= latest.maxAttempts) {
       return {
         requeued: false,
         job: latest,

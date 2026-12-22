@@ -93,26 +93,54 @@ export class OpenAiProviderAdapter implements AiProviderAdapter {
 
   private normalizeError(error: unknown, model: string): StoryCrownAiError {
     if (error instanceof StoryCrownAiError) return error;
+    const status =
+      typeof error === 'object' && error !== null && 'status' in error
+        ? Number((error as { status?: unknown }).status)
+        : undefined;
+    const code =
+      typeof error === 'object' && error !== null && 'code' in error
+        ? String((error as { code?: unknown }).code)
+        : undefined;
+
+    console.error('StoryCrown OpenAI provider error:', {
+      model,
+      httpStatus: Number.isFinite(status) ? status : undefined,
+      providerCode: code,
+    });
+
+    const diagnostic = {
+      httpStatus: Number.isFinite(status) ? status : undefined,
+      providerCode: code,
+    };
+
+    if (error instanceof OpenAI.NotFoundError) {
+      return new StoryCrownAiError('MODEL_UNAVAILABLE', {
+        provider: this.id,
+        model,
+        retryable: true,
+        diagnostic,
+      });
+    }
     if (error instanceof OpenAI.BadRequestError || error instanceof OpenAI.UnprocessableEntityError) {
-      return new StoryCrownAiError('INVALID_DOCUMENT', { provider: this.id, model, retryable: false });
+      return new StoryCrownAiError('INVALID_DOCUMENT', { provider: this.id, model, retryable: false, diagnostic });
     }
     if (error instanceof OpenAI.AuthenticationError || error instanceof OpenAI.PermissionDeniedError) {
-      return new StoryCrownAiError('CONFIGURATION_ERROR', { provider: this.id, model, retryable: false });
+      return new StoryCrownAiError('CONFIGURATION_ERROR', { provider: this.id, model, retryable: false, diagnostic });
     }
     if (error instanceof OpenAI.RateLimitError) {
-      return new StoryCrownAiError('RATE_LIMITED', { provider: this.id, model, retryable: true });
+      return new StoryCrownAiError('RATE_LIMITED', { provider: this.id, model, retryable: true, diagnostic });
     }
     if (error instanceof OpenAI.APIConnectionTimeoutError) {
-      return new StoryCrownAiError('TIMEOUT', { provider: this.id, model, retryable: true });
+      return new StoryCrownAiError('TIMEOUT', { provider: this.id, model, retryable: true, diagnostic });
     }
     if (error instanceof OpenAI.APIConnectionError || error instanceof OpenAI.InternalServerError) {
-      return new StoryCrownAiError('PROVIDER_UNAVAILABLE', { provider: this.id, model, retryable: true });
+      return new StoryCrownAiError('PROVIDER_UNAVAILABLE', { provider: this.id, model, retryable: true, diagnostic });
     }
     const name = error instanceof Error ? error.name : '';
     if (name === 'AbortError' || name === 'TimeoutError') {
-      return new StoryCrownAiError('TIMEOUT', { provider: this.id, model, retryable: true });
+      return new StoryCrownAiError('TIMEOUT', { provider: this.id, model, retryable: true, diagnostic });
     }
-    return new StoryCrownAiError('PROVIDER_UNAVAILABLE', { provider: this.id, model, retryable: true });
+    return new StoryCrownAiError('PROVIDER_UNAVAILABLE', { provider: this.id, model, retryable: true, diagnostic });
   }
 
   async executeJsonTask(request: AiJsonTaskRequest): Promise<AiJsonTaskResponse> {

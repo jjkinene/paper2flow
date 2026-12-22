@@ -11,6 +11,7 @@ import { randomUUID } from 'node:crypto';
 import {
   JOB_STATE_PROGRESS,
   canTransitionJobState,
+  isRetryableJobErrorCategory,
   type CreateDocumentJobInput,
   type DocumentJobRecord,
   type DocumentJobState,
@@ -141,7 +142,8 @@ export class InMemoryDocumentJobStore implements DocumentJobStore {
     const job = this.jobs.get(jobId);
     if (!job || job.ownerId !== ownerId) return null;
     if (job.status !== 'failed') return null;
-    if (!job.canRetry || job.attemptCount >= job.maxAttempts) return null;
+    const retryEligible = job.canRetry || isRetryableJobErrorCategory(job.errorCategory);
+    if (!retryEligible || job.attemptCount >= job.maxAttempts) return null;
 
     const now = new Date().toISOString();
     const updated: DocumentJobRecord = {
@@ -446,7 +448,8 @@ export class SupabaseDocumentJobStore implements DocumentJobStore {
     const existing = await this.getJobById(jobId);
     if (!existing || existing.ownerId !== ownerId) return null;
     if (existing.status !== 'failed') return null;
-    if (!existing.canRetry || existing.attemptCount >= existing.maxAttempts) return null;
+    const retryEligible = existing.canRetry || isRetryableJobErrorCategory(existing.errorCategory);
+    if (!retryEligible || existing.attemptCount >= existing.maxAttempts) return null;
 
     const now = new Date().toISOString();
     const { data, error } = await supabase

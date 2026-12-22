@@ -472,14 +472,95 @@ export class StoryCrownAiGateway {
       throw aiErr;
     }
 
-    // 5. Execute across routed candidates with bounded retries & safe fallback
+    // 5. Expand routed providers into live-verified model candidates (with safe fallback)
+    const executionCandidates: Array<{
+      provider: AiProviderId;
+      model: string;
+      adapter: AiProviderAdapter;
+    }> = [];
+    let discoveryConfigError: StoryCrownAiError | null = null;
+
+    for (let i = 0; i < routePlan.length; i += 1) {
+      const route = routePlan[i];
+      if (i === 0 && params.context.preferredModel) {
+        executionCandidates.push({
+          provider: route.provider,
+          model: params.context.preferredModel,
+          adapter: route.adapter,
+        });
+        continue;
+      }
+
+      if (route.adapter.resolveCandidateModels) {
+        try {
+          const models = await route.adapter.resolveCandidateModels(
+            classification.complexity,
+            params.context.signal,
+          );
+          const uniqueModels = models.length > 0 ? models : [route.model];
+          for (const model of uniqueModels) {
+            executionCandidates.push({ provider: route.provider, model, adapter: route.adapter });
+          }
+        } catch (err) {
+          if (err instanceof StoryCrownAiError && err.category === 'CONFIGURATION_ERROR') {
+            discoveryConfigError = err;
+            // Skip this misconfigured provider and still try any configured fallback provider
+            continue;
+          }
+          executionCandidates.push({ provider: route.provider, model: route.model, adapter: route.adapter });
+        }
+      } else {
+        executionCandidates.push({ provider: route.provider, model: route.model, adapter: route.adapter });
+      }
+    }
+
+    if (executionCandidates.length === 0) {
+      const cfgErr =
+        discoveryConfigError ??
+        new StoryCrownAiError('CONFIGURATION_ERROR', {
+          provider: primaryCandidate.provider,
+          model: primaryCandidate.model,
+          retryable: false,
+        });
+      await this.telemetryStore.recordOperation({
+        requestId,
+        jobId: params.context.jobId ?? null,
+        userId: actorUserId,
+        organizationId: params.context.organizationId ?? null,
+        product: params.context.product,
+        operation: params.capability,
+        provider: cfgErr.provider ?? primaryCandidate.provider,
+        model: cfgErr.model ?? primaryCandidate.model,
+        timestamp,
+        documentId: params.context.documentId ?? null,
+        fileCount,
+        pageCount,
+        inputTokens: 0,
+        outputTokens: 0,
+        estimatedCostUsd: 0,
+        durationMs: Date.now() - startedAt,
+        retries: 0,
+        success: false,
+        errorCategory: cfgErr.category,
+        confidenceMetrics: null,
+      });
+      throw cfgErr;
+    }
+
+    // 6. Execute across live model candidates & fallback providers
     let totalRetries = 0;
     let lastError: StoryCrownAiError = new StoryCrownAiError('PROVIDER_UNAVAILABLE');
-    let lastProvider: AiProviderId = primaryCandidate.provider;
-    let lastModel: string = primaryCandidate.model;
+    let lastProvider: AiProviderId = executionCandidates[0].provider;
+    let lastModel: string = executionCandidates[0].model;
+    const failedConfigProviders = new Set<AiProviderId>();
 
-    for (let candidateIdx = 0; candidateIdx < routePlan.length; candidateIdx += 1) {
-      const candidate = routePlan[candidateIdx];
+    for (let candidateIdx = 0; candidateIdx < executionCandidates.length; candidateIdx += 1) {
+      const candidate = executionCandidates[candidateIdx];
+      // Never re-attempt a provider that already failed with permanent credential/config error
+      if (failedConfigProviders.has(candidate.provider)) {
+        continue;
+      }
+
       lastProvider = candidate.provider;
       lastModel = candidate.model;
 
@@ -505,7 +586,7 @@ export class StoryCrownAiGateway {
             signal: params.context.signal,
           });
 
-          // 6. Strict JSON & Schema Validation + Confidence Evaluation
+          // 7. Strict JSON & Schema Validation + Confidence Evaluation
           const parsedRaw =
             response.parsedJson ?? parseJsonSafely(response.rawText, candidate.provider, candidate.model);
 
@@ -516,7 +597,7 @@ export class StoryCrownAiGateway {
             requestId,
           });
 
-          // 7. Final Token Usage & Cost Calculation
+          // 8. Final Token Usage & Cost Calculation
           const inputTokens = response.usage?.inputTokens ?? estimatedTokens.inputTokens;
           const outputTokens = response.usage?.outputTokens ?? estimatedTokens.outputTokens;
           const finalCostUsd = calculateCostUsd(response.model, inputTokens, outputTokens);
@@ -557,14 +638,14 @@ export class StoryCrownAiGateway {
                 });
           lastError = aiError;
 
-          // Never retry refusals, invalid documents, or schema violations on the same call
-          const shouldRetrySameCandidate =
-            aiError.retryable && attempt + 1 < MAX_ATTEMPTS_PER_CANDIDATE;
-          if (shouldRetrySameCandidate) {
-            continue;
+          // If one provider has bad/expired credentials, skip its remaining models
+          // and try the next distinct fallback provider (if any), rather than retrying it.
+          if (aiError.category === 'CONFIGURATION_ERROR') {
+            failedConfigProviders.add(candidate.provider);
+            break;
           }
 
-          // If non-retryable (e.g. REFUSED / INVALID_DOCUMENT / INVALID_SCHEMA), stop immediately.
+          // Never retry refusals, invalid documents, or schema violations across providers
           if (!aiError.retryable) {
             await this.telemetryStore.recordOperation({
               requestId,
@@ -591,7 +672,17 @@ export class StoryCrownAiGateway {
             throw aiError;
           }
 
-          // Retryable error exhausted on this provider -> break inner loop to try fallback provider
+          // Immediately move to the next candidate model/provider on 404 MODEL_UNAVAILABLE or 429 RATE_LIMITED
+          if (aiError.category === 'MODEL_UNAVAILABLE' || aiError.category === 'RATE_LIMITED') {
+            break;
+          }
+
+          // Transient error (INCOMPLETE, TIMEOUT, 5xx): retry same candidate once with higher token budget
+          const shouldRetrySameCandidate = attempt + 1 < MAX_ATTEMPTS_PER_CANDIDATE;
+          if (shouldRetrySameCandidate) {
+            continue;
+          }
+
           break;
         }
       }

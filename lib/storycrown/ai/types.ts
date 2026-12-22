@@ -32,6 +32,7 @@ export type AiErrorCategory =
   | 'INVALID_SCHEMA'
   | 'TIMEOUT'
   | 'RATE_LIMITED'
+  | 'MODEL_UNAVAILABLE'
   | 'PROVIDER_UNAVAILABLE'
   | 'CONFIGURATION_ERROR'
   | 'INTERNAL_ERROR';
@@ -44,18 +45,28 @@ const SAFE_USER_MESSAGES: Record<AiErrorCategory, string> = {
   REFUSED: 'The document could not be processed. Please check the file and try a different document.',
   INCOMPLETE: 'The document could not be fully read. Try a clearer or shorter PDF, or upload a sharper image.',
   INVALID_SCHEMA: 'We could not identify form fields in this document. Upload a clearer form with at least one readable field.',
-  TIMEOUT: 'Document processing timed out. Please try again with a smaller or clearer file.',
-  RATE_LIMITED: 'AI processing is temporarily busy. Please try again in a few moments.',
+  TIMEOUT: 'Document processing timed out. You can safely retry processing.',
+  RATE_LIMITED: 'AI processing is temporarily busy. Please wait a moment and retry processing.',
+  MODEL_UNAVAILABLE: 'The configured AI model is currently unavailable for this project. Please retry or check model settings.',
   PROVIDER_UNAVAILABLE: 'Form extraction is temporarily unavailable. Please try again in a few minutes.',
-  CONFIGURATION_ERROR: 'AI processing is not configured on this server.',
+  CONFIGURATION_ERROR: 'AI provider credentials or permissions need attention on the server. Please contact the administrator.',
   INTERNAL_ERROR: 'Document processing failed unexpectedly. Please try again.',
 };
+
+/** Strictly non-secret, non-PII diagnostic metadata for observability logs. */
+export interface AiErrorDiagnostic {
+  httpStatus?: number;
+  providerStatus?: string;
+  providerCode?: string;
+  reason?: string;
+}
 
 export class StoryCrownAiError extends Error {
   readonly category: AiErrorCategory;
   readonly retryable: boolean;
   readonly provider?: AiProviderId;
   readonly model?: string;
+  readonly diagnostic?: AiErrorDiagnostic;
 
   constructor(
     category: AiErrorCategory,
@@ -64,6 +75,7 @@ export class StoryCrownAiError extends Error {
       provider?: AiProviderId;
       model?: string;
       message?: string;
+      diagnostic?: AiErrorDiagnostic;
     },
   ) {
     super(options?.message ?? SAFE_USER_MESSAGES[category]);
@@ -74,9 +86,11 @@ export class StoryCrownAiError extends Error {
       (category === 'INCOMPLETE' ||
         category === 'RATE_LIMITED' ||
         category === 'TIMEOUT' ||
+        category === 'MODEL_UNAVAILABLE' ||
         category === 'PROVIDER_UNAVAILABLE');
     this.provider = options?.provider;
     this.model = options?.model;
+    this.diagnostic = options?.diagnostic;
   }
 }
 
@@ -140,6 +154,11 @@ export interface AiProviderAdapter {
   readonly id: AiProviderId;
   isConfigured(): boolean;
   defaultModelFor(complexity: AiTaskComplexity): string;
+  /**
+   * Optional dynamic discovery returning ordered live-verified models supported
+   * by this provider/key for the requested complexity tier.
+   */
+  resolveCandidateModels?(complexity: AiTaskComplexity, signal?: AbortSignal): Promise<string[]>;
   executeJsonTask(request: AiJsonTaskRequest): Promise<AiJsonTaskResponse>;
 }
 

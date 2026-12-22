@@ -67,6 +67,7 @@ export function isActiveJobState(state: DocumentJobState): boolean {
 const RETRYABLE_ERROR_CATEGORIES = new Set<string>([
   'TIMEOUT',
   'RATE_LIMITED',
+  'MODEL_UNAVAILABLE',
   'PROVIDER_UNAVAILABLE',
   'INCOMPLETE',
   'SOURCE_UNAVAILABLE',
