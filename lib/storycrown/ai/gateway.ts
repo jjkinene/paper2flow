@@ -60,6 +60,16 @@ import { OpenAiProviderAdapter } from './adapters/openai';
 const INITIAL_OUTPUT_TOKENS = 8192;
 const RETRY_OUTPUT_TOKENS = 16384;
 const MAX_ATTEMPTS_PER_CANDIDATE = 2;
+const PER_ATTEMPT_TIMEOUT_MS = 35_000;
+
+function buildAttemptSignal(outerSignal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const attemptTimeout = AbortSignal.timeout(timeoutMs);
+  if (!outerSignal) return attemptTimeout;
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([outerSignal, attemptTimeout]);
+  }
+  return outerSignal.aborted ? outerSignal : attemptTimeout;
+}
 
 const ALLOWED_DOCUMENT_MIMES = new Set([
   'application/pdf',
@@ -593,6 +603,16 @@ export class StoryCrownAiGateway {
             : RETRY_OUTPUT_TOKENS;
 
         try {
+          if (params.context.signal?.aborted) {
+            throw new StoryCrownAiError('TIMEOUT', {
+              provider: candidate.provider,
+              model: candidate.model,
+              retryable: true,
+              diagnostic: { reason: 'OVERALL_JOB_TIMEOUT' },
+            });
+          }
+
+          const attemptSignal = buildAttemptSignal(params.context.signal, PER_ATTEMPT_TIMEOUT_MS);
           const response = await candidate.adapter.executeJsonTask({
             capability: params.capability,
             model: candidate.model,
@@ -602,7 +622,7 @@ export class StoryCrownAiGateway {
             jsonSchema: params.jsonSchema,
             schemaName: params.schemaName,
             maxOutputTokens,
-            signal: params.context.signal,
+            signal: attemptSignal,
           });
 
           // 7. Strict JSON & Schema Validation + Confidence Evaluation
@@ -715,8 +735,13 @@ export class StoryCrownAiGateway {
             throw enrichedFatal;
           }
 
-          // Immediately move to the next candidate model/provider on 404 MODEL_UNAVAILABLE or 429 RATE_LIMITED
-          if (aiError.category === 'MODEL_UNAVAILABLE' || aiError.category === 'RATE_LIMITED') {
+          // Immediately move to the next candidate model/provider on 404 MODEL_UNAVAILABLE,
+          // 429 RATE_LIMITED, or per-attempt TIMEOUT (do not burn another 35s on a stalled model!)
+          if (
+            aiError.category === 'MODEL_UNAVAILABLE' ||
+            aiError.category === 'RATE_LIMITED' ||
+            aiError.category === 'TIMEOUT'
+          ) {
             break;
           }
 
@@ -792,12 +817,16 @@ export class StoryCrownAiGateway {
 
     const hint = input.hintLanguage ? ` Document language hint: ${input.hintLanguage}.` : '';
     const pageCount = Math.max(1, input.pageCount ?? context.pageCount ?? input.files.length);
+    const pageScopeHint =
+      input.pageNumbers && input.pageNumbers.length > 0
+        ? ` The provided images correspond to original document page(s): ${input.pageNumbers.join(', ')}. Use these exact 1-based pageNumber values for sections, fields, and tables.`
+        : '';
 
     return this.executeCapability<Paper2FlowDocumentV1>({
       capability: 'extractDocument',
       context: { ...context, fileCount: input.files.length, pageCount },
       systemPrompt: buildDocumentSystemPrompt(this.confidenceThresholds),
-      userPrompt: `Extract the complete form structure, sections, fields, and tables from the supplied document(s).${hint}`,
+      userPrompt: `Extract the complete form structure, sections, fields, and tables from the supplied document(s).${pageScopeHint}${hint}`,
       files: input.files,
       jsonSchema: DOCUMENT_EXTRACTION_JSON_SCHEMA,
       schemaName: 'paper2flow_document_v1',

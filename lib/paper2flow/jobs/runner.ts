@@ -1,17 +1,18 @@
 import 'server-only';
 
 /**
- * Paper2Flow — Durable Document Processing Job Runner
+ * Paper2Flow — Durable Document Processing Job Runner (Single-Shot + Multi-Page Batch)
  *
  * Executes the complete Phase 2 pipeline with explicit state transitions,
- * idempotency, retries, and safe failure recovery:
+ * idempotency, per-batch checkpointing, retries, and safe failure recovery:
  *
  *   queued -> validating -> normalizing -> extracting (Story Crown AI Gateway)
  *     -> validating_result -> awaiting_review
  *
- * Any failure categorizes the error, decides whether safe retry is allowed,
- * persists user-safe status on both `document_jobs` and `forms`, and never
- * leaks secrets or raw document content.
+ * For documents >= 3 pages (or > 2 MB), splits extraction into controlled
+ * 1–2 page batches, checkpoints each completed batch in `result_metadata`,
+ * resumes only failed batches on retry without reprocessing completed ones,
+ * and merges all pages into one strict `Paper2FlowDocumentV1`.
  */
 
 import {
@@ -25,6 +26,15 @@ import {
   type NormalizationInputFile,
 } from '../ingestion/normalize';
 import {
+  materializeBatchAiParts,
+  mergeBatchCanonicalDocuments,
+  planDocumentBatches,
+  shouldUseBatchExtraction,
+  type CompletedBatchPayload,
+  type PdfBatchRenderer,
+} from '../ingestion/multipage';
+import {
+  Paper2FlowDocumentV1Zod,
   canonicalV1ToDraftSchema,
   type Paper2FlowDocumentV1,
 } from '../schema/v1';
@@ -59,6 +69,9 @@ export interface DocumentJobRunnerDeps {
   aiGateway: Pick<StoryCrownAiGateway, 'extractDocument'>;
   formBridge: FormPersistenceBridge;
   scanner?: MalwareScanner;
+  pdfBatchRenderer?: PdfBatchRenderer;
+  batchConcurrency?: number;
+  pagesPerBatch?: number;
   timeoutMs?: number;
 }
 
@@ -69,7 +82,18 @@ export interface JobRunOutcome {
   skipped?: boolean;
 }
 
-const DEFAULT_JOB_TIMEOUT_MS = 120_000;
+interface StoredBatchCheckpoint {
+  batchKey: string;
+  pageNumbers: number[];
+  emptyBatch?: boolean;
+  document?: Paper2FlowDocumentV1;
+  provider?: string;
+  model?: string;
+  estimatedCostUsd?: number;
+}
+
+const DEFAULT_JOB_TIMEOUT_MS = 165_000; // Fits safely inside 180s serverless route maxDuration
+const DEFAULT_BATCH_CONCURRENCY = 2;
 
 function mimeFromStoragePath(storagePath: string): AllowedUploadMimeType {
   const ext = storagePath.split('.').pop()?.toLowerCase() ?? '';
@@ -135,6 +159,44 @@ function classifyFailure(error: unknown): {
   };
 }
 
+function loadExistingBatchCheckpoints(
+  resultMetadata: Record<string, unknown> | null,
+): Record<string, StoredBatchCheckpoint> {
+  if (!resultMetadata || typeof resultMetadata !== 'object') return {};
+  const raw = resultMetadata.completedBatches;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+
+  const valid: Record<string, StoredBatchCheckpoint> = {};
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (!val || typeof val !== 'object') continue;
+    const entry = val as Record<string, unknown>;
+    if (!Array.isArray(entry.pageNumbers)) continue;
+
+    if (entry.emptyBatch === true) {
+      valid[key] = {
+        batchKey: key,
+        pageNumbers: entry.pageNumbers.map(Number).filter((n) => Number.isInteger(n) && n >= 1),
+        emptyBatch: true,
+        estimatedCostUsd: Number(entry.estimatedCostUsd ?? 0),
+      };
+      continue;
+    }
+
+    const parsedDoc = Paper2FlowDocumentV1Zod.safeParse(entry.document);
+    if (parsedDoc.success) {
+      valid[key] = {
+        batchKey: key,
+        pageNumbers: entry.pageNumbers.map(Number).filter((n) => Number.isInteger(n) && n >= 1),
+        document: parsedDoc.data,
+        provider: typeof entry.provider === 'string' ? entry.provider : undefined,
+        model: typeof entry.model === 'string' ? entry.model : undefined,
+        estimatedCostUsd: Number(entry.estimatedCostUsd ?? 0),
+      };
+    }
+  }
+  return valid;
+}
+
 export class DocumentJobRunner {
   private readonly deps: DocumentJobRunnerDeps;
 
@@ -143,8 +205,8 @@ export class DocumentJobRunner {
   }
 
   /**
-   * Execute a queued durable document job end-to-end with strict idempotency.
-   * If the job was already claimed by another request/worker, returns `{ skipped: true }`.
+   * Execute a queued durable document job end-to-end with strict idempotency
+   * and per-batch resume on retry.
    */
   async executeJob(jobId: string): Promise<JobRunOutcome> {
     const claimed = await this.deps.jobStore.claimQueuedJob(jobId);
@@ -158,6 +220,8 @@ export class DocumentJobRunner {
 
     const timeoutMs = this.deps.timeoutMs ?? DEFAULT_JOB_TIMEOUT_MS;
     const signal = AbortSignal.timeout(timeoutMs);
+    const completedBatches = loadExistingBatchCheckpoints(claimed.resultMetadata);
+    let failedBatchKey: string | null = null;
 
     try {
       await this.deps.formBridge.markFormStatus(claimed.formId, 'processing', null);
@@ -226,8 +290,14 @@ export class DocumentJobRunner {
       await this.deps.jobStore.transitionJob(claimed.id, 'normalizing');
       const bundle = await normalizeDocumentFiles(normalizationInputs);
 
-      // 4. EXTRACTING stage: Invoke Phase 1 Story Crown AI Gateway with normalized multi-file bundle
+      const useBatches = shouldUseBatchExtraction(bundle);
+      const batchPlans = useBatches
+        ? planDocumentBatches(bundle, { pagesPerBatch: this.deps.pagesPerBatch })
+        : [];
+
+      // 4. EXTRACTING stage
       await this.deps.jobStore.transitionJob(claimed.id, 'extracting', {
+        progress: 45,
         normalizationSummary: {
           documentKind: bundle.documentKind,
           fileCount: bundle.files.length,
@@ -235,49 +305,188 @@ export class DocumentJobRunner {
           totalNormalizedBytes: bundle.totalNormalizedBytes,
           bundleSha256: bundle.bundleSha256,
           normalizationsApplied: bundle.normalizationsApplied,
+          extractionMode: useBatches ? 'chunked_batches' : 'single_shot',
+          batchCount: useBatches ? batchPlans.length : 1,
         },
       });
 
-      const extractionResult = await this.deps.aiGateway.extractDocument(
-        {
-          files: bundle.aiFileParts,
-          pageCount: bundle.totalPages,
-        },
-        {
-          userId: claimed.ownerId,
-          product: 'paper2flow',
+      let finalDocument: Paper2FlowDocumentV1;
+      let lastTelemetry: AiOperationRecord | undefined;
+      let totalEstimatedCostUsd = 0;
+
+      if (!useBatches) {
+        // Fast single-shot path for 1–2 page documents (<= 2 MB)
+        const extractionResult = await this.deps.aiGateway.extractDocument(
+          {
+            files: bundle.aiFileParts,
+            pageCount: bundle.totalPages,
+            pageNumbers: Array.from({ length: bundle.totalPages }, (_, i) => i + 1),
+          },
+          {
+            userId: claimed.ownerId,
+            product: 'paper2flow',
+            documentId: claimed.formId,
+            jobId: claimed.id,
+            fileCount: bundle.files.length,
+            pageCount: bundle.totalPages,
+            signal,
+          },
+        );
+        finalDocument = extractionResult.data;
+        lastTelemetry = extractionResult.telemetry;
+        totalEstimatedCostUsd = extractionResult.telemetry.estimatedCostUsd;
+      } else {
+        // Controlled small-batch path (3–30 pages or > 2 MB) with checkpointing & resume
+        const pendingPlans = batchPlans.filter((plan) => !completedBatches[plan.batchKey]);
+        const concurrency = Math.max(1, this.deps.batchConcurrency ?? DEFAULT_BATCH_CONCURRENCY);
+        let cursor = 0;
+        let firstBatchError: unknown = null;
+
+        const runWorker = async () => {
+          while (!firstBatchError) {
+            const idx = cursor;
+            cursor += 1;
+            if (idx >= pendingPlans.length) break;
+
+            const plan = pendingPlans[idx];
+            try {
+              const batchParts = await materializeBatchAiParts(
+                bundle,
+                plan,
+                this.deps.pdfBatchRenderer,
+              );
+
+              const batchRes = await this.deps.aiGateway.extractDocument(
+                {
+                  files: batchParts,
+                  pageCount: plan.pageNumbers.length,
+                  pageNumbers: plan.pageNumbers,
+                },
+                {
+                  userId: claimed.ownerId,
+                  product: 'paper2flow',
+                  documentId: claimed.formId,
+                  jobId: claimed.id,
+                  fileCount: batchParts.length,
+                  pageCount: plan.pageNumbers.length,
+                  signal,
+                },
+              );
+
+              completedBatches[plan.batchKey] = {
+                batchKey: plan.batchKey,
+                pageNumbers: plan.pageNumbers,
+                document: batchRes.data,
+                provider: batchRes.telemetry.provider,
+                model: batchRes.telemetry.model,
+                estimatedCostUsd: batchRes.telemetry.estimatedCostUsd,
+              };
+              lastTelemetry = batchRes.telemetry;
+            } catch (err) {
+              // On multi-batch documents, a cover/instruction page with zero fields
+              // returns INVALID_SCHEMA; mark it empty so remaining pages still succeed.
+              if (
+                batchPlans.length > 1 &&
+                err instanceof StoryCrownAiError &&
+                err.category === 'INVALID_SCHEMA'
+              ) {
+                completedBatches[plan.batchKey] = {
+                  batchKey: plan.batchKey,
+                  pageNumbers: plan.pageNumbers,
+                  emptyBatch: true,
+                  estimatedCostUsd: 0,
+                };
+              } else {
+                if (!firstBatchError) {
+                  firstBatchError = err;
+                  failedBatchKey = plan.batchKey;
+                }
+                break;
+              }
+            }
+
+            // Persist checkpoint progress after each completed batch so retries never repeat work
+            const completedCount = Object.keys(completedBatches).length;
+            const batchProgress = Math.min(
+              88,
+              45 + Math.round((completedCount / batchPlans.length) * 43),
+            );
+            await this.deps.jobStore.transitionJob(claimed.id, 'extracting', {
+              progress: batchProgress,
+              resultMetadata: {
+                completedBatches,
+                completedBatchCount: completedCount,
+                totalBatchCount: batchPlans.length,
+              },
+            });
+          }
+        };
+
+        const workerCount = Math.min(concurrency, Math.max(1, pendingPlans.length));
+        await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+        if (firstBatchError) {
+          throw firstBatchError;
+        }
+
+        // Collect all non-empty batch documents in page order and merge into Canonical v1
+        const mergedInputs: CompletedBatchPayload[] = [];
+        for (const plan of batchPlans) {
+          const cp = completedBatches[plan.batchKey];
+          if (!cp) continue;
+          totalEstimatedCostUsd += Number(cp.estimatedCostUsd ?? 0);
+          if (!cp.emptyBatch && cp.document) {
+            mergedInputs.push({
+              batchKey: cp.batchKey,
+              pageNumbers: cp.pageNumbers,
+              document: cp.document,
+            });
+          }
+        }
+
+        if (mergedInputs.length === 0) {
+          throw new StoryCrownAiError('INVALID_SCHEMA', { retryable: false });
+        }
+
+        finalDocument = mergeBatchCanonicalDocuments(mergedInputs, {
           documentId: claimed.formId,
-          jobId: claimed.id,
           fileCount: bundle.files.length,
-          pageCount: bundle.totalPages,
-          signal,
-        },
-      );
+          totalPages: bundle.totalPages,
+          mimeTypes: bundle.files.map((f) => f.originalMimeType),
+          jobId: claimed.id,
+        });
+      }
 
       // 5. VALIDATING_RESULT stage: Project canonical schema v1 & persist idempotently
-      await this.deps.jobStore.transitionJob(claimed.id, 'validating_result');
-      const draftSchema = canonicalV1ToDraftSchema(extractionResult.data);
+      await this.deps.jobStore.transitionJob(claimed.id, 'validating_result', {
+        progress: 92,
+      });
+      const draftSchema = canonicalV1ToDraftSchema(finalDocument);
       await this.deps.formBridge.saveExtractedDraft(claimed.formId, draftSchema);
 
       // 6. AWAITING_REVIEW stage: Ready for human-in-the-loop review
       const finishedJob = await this.deps.jobStore.transitionJob(claimed.id, 'awaiting_review', {
+        progress: 100,
         resultMetadata: {
-          schemaVersion: extractionResult.data.schemaVersion,
-          provider: extractionResult.telemetry.provider,
-          model: extractionResult.telemetry.model,
-          sourceLanguage: extractionResult.data.document.sourceLanguage,
-          textDirection: extractionResult.data.document.textDirection,
-          fieldCount: extractionResult.data.fields.length,
-          sectionCount: extractionResult.data.sections.length,
-          confidence: extractionResult.data.confidence,
-          estimatedCostUsd: extractionResult.telemetry.estimatedCostUsd,
+          schemaVersion: finalDocument.schemaVersion,
+          provider: lastTelemetry?.provider ?? finalDocument.metadata.provider,
+          model: lastTelemetry?.model ?? finalDocument.metadata.model,
+          sourceLanguage: finalDocument.document.sourceLanguage,
+          textDirection: finalDocument.document.textDirection,
+          totalPages: finalDocument.document.pageCount,
+          batchCount: useBatches ? batchPlans.length : 1,
+          fieldCount: finalDocument.fields.length,
+          sectionCount: finalDocument.sections.length,
+          tableCount: finalDocument.tables.length,
+          confidence: finalDocument.confidence,
+          estimatedCostUsd: Number(totalEstimatedCostUsd.toFixed(6)),
         },
       });
 
       return {
         job: finishedJob ?? claimed,
-        document: extractionResult.data,
-        telemetry: extractionResult.telemetry,
+        document: finalDocument,
+        telemetry: lastTelemetry,
       };
     } catch (error) {
       const failure = classifyFailure(error);
@@ -286,14 +495,26 @@ export class DocumentJobRunner {
         ? new Date(Date.now() + computeRetryBackoffMs(claimed.attemptCount)).toISOString()
         : null;
 
+      // Preserve any already-completed page batches so retry resumes without re-processing them!
+      const hasCheckpoints = Object.keys(completedBatches).length > 0;
+      const failureMeta: Record<string, unknown> = {};
+      if (failure.diagnostic) {
+        failureMeta.lastErrorDiagnostic = failure.diagnostic;
+      }
+      if (failedBatchKey) {
+        failureMeta.failedBatchKey = failedBatchKey;
+      }
+      if (hasCheckpoints) {
+        failureMeta.completedBatches = completedBatches;
+        failureMeta.completedBatchCount = Object.keys(completedBatches).length;
+      }
+
       await this.deps.jobStore.transitionJob(claimed.id, 'failed', {
         errorCategory: failure.category,
         errorMessage: failure.userMessage,
         canRetry,
         nextRetryAt,
-        resultMetadata: failure.diagnostic
-          ? { lastErrorDiagnostic: failure.diagnostic }
-          : undefined,
+        resultMetadata: Object.keys(failureMeta).length > 0 ? failureMeta : undefined,
       });
 
       await this.deps.formBridge.markFormStatus(claimed.formId, 'failed', failure.userMessage);

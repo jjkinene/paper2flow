@@ -80,6 +80,8 @@ test('Gemini adapter sends API key only via header, parses usageMetadata, and ro
   const store = new InMemoryAiTelemetryStore();
   const gemini = new GeminiProviderAdapter({
     apiKey: 'test-secret-key',
+    standardModel: 'gemini-3.7-flash',
+    complexModel: 'gemini-3.8-flash',
     enableModelDiscovery: false,
     fetchImpl: fakeFetch,
   });
@@ -92,7 +94,7 @@ test('Gemini adapter sends API key only via header, parses usageMetadata, and ro
 
   assert.doesNotMatch(capturedUrl, /test-secret-key/, 'API key must NEVER appear in request URL');
   assert.equal(capturedHeaders['x-goog-api-key'], 'test-secret-key');
-  assert.match(capturedUrl, /models\/gemini-2\.5-flash:generateContent/);
+  assert.match(capturedUrl, /models\/gemini-3\.7-flash:generateContent/);
 
   assert.equal(result.data.schemaVersion, '1.0');
   assert.equal(result.data.document.sourceLanguage, 'sw');
@@ -104,18 +106,18 @@ test('Gemini adapter sends API key only via header, parses usageMetadata, and ro
   // Verify full §4 telemetry recording
   assert.equal(store.records.length, 1);
   assert.equal(result.telemetry.provider, 'gemini');
-  assert.equal(result.telemetry.model, 'gemini-2.5-flash');
+  assert.equal(result.telemetry.model, 'gemini-3.7-flash');
   assert.equal(result.telemetry.inputTokens, 2000);
   assert.equal(result.telemetry.outputTokens, 500);
-  assert.equal(result.telemetry.estimatedCostUsd, calculateCostUsd('gemini-2.5-flash', 2000, 500));
+  assert.equal(result.telemetry.estimatedCostUsd, calculateCostUsd('gemini-3.7-flash', 2000, 500));
   assert.equal(result.telemetry.success, true);
 
-  // Multi-page complex document escalates to gemini-2.5-pro automatically
+  // Multi-page complex document escalates to configured complex model automatically
   await gateway.extractDocument(
     { files: [{ bytes: samplePdfBytes, mimeType: 'application/pdf' }], pageCount: 6 },
     { userId: 'user-1', organizationId: 'org-1', product: 'paper2flow', documentId: 'doc-1' },
   );
-  assert.match(capturedUrl, /models\/gemini-2\.5-pro:generateContent/);
+  assert.match(capturedUrl, /models\/gemini-3\.8-flash:generateContent/);
 
   const docUsage = await store.getDocumentUsage('doc-1');
   assert.equal(docUsage.operations, 2);

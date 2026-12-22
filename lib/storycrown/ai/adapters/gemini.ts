@@ -11,7 +11,8 @@ import {
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 const MODEL_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
-const MAX_CANDIDATE_MODELS = 3;
+const UNAVAILABLE_MODEL_TTL_MS = 60 * 60 * 1000; // 60 minutes negative cache for 404 models
+const MAX_CANDIDATE_MODELS = 4;
 
 interface GeminiCandidate {
   finishReason?: string;
@@ -109,11 +110,13 @@ export function selectRankedGeminiModels(
   complexity: AiTaskComplexity,
   preferredModel?: string,
   fallbackStandardModel?: string,
+  excludedUnavailable?: ReadonlySet<string>,
 ): string[] {
   const eligible = availableModelIds
     .map((name) => name.replace(/^models\//, '').trim())
     .filter((id) => {
       if (!id.startsWith('gemini-')) return false;
+      if (excludedUnavailable?.has(id)) return false;
       const lower = id.toLowerCase();
       return !EXCLUDED_MODEL_SUBSTRINGS.some((sub) => lower.includes(sub));
     });
@@ -121,16 +124,22 @@ export function selectRankedGeminiModels(
   const uniqueEligible = Array.from(new Set(eligible));
   if (uniqueEligible.length === 0) return [];
 
+  const hasModernGemini3 = uniqueEligible.some((id) => /^gemini-[3-9]\b/.test(id.toLowerCase()));
+
   const scoreModel = (id: string): number => {
     const lower = id.toLowerCase();
     let score = 0;
 
-    // Extract major.minor version if present (e.g. gemini-3.8-flash -> 3.8, gemini-2.5-flash -> 2.5)
+    // Extract major.minor version if present (e.g. gemini-3.7-flash -> 3.7, gemini-2.5-flash -> 2.5)
     const verMatch = lower.match(/^gemini-(\d+)(?:\.(\d+))?/);
     if (verMatch) {
       const major = Number(verMatch[1]);
       const minor = Number(verMatch[2] ?? 0);
       score += major * 100 + minor * 10;
+      // Strongly demote deprecated 2.5 models when modern Gemini 3+ models are available
+      if (hasModernGemini3 && major < 3) {
+        score -= 200;
+      }
     } else {
       // Named aliases (e.g., gemini-flash-latest, gemini-pro-latest)
       score += 260;
@@ -142,16 +151,20 @@ export function selectRankedGeminiModels(
     if (/\d{2}-\d{4}|\d{4}-\d{2}|-\d{3}$/.test(lower)) score -= 10;
     if (lower.includes('latest')) score += 20;
 
+    // Prefer proven low-latency Flash models first for reliable serverless PDF extraction
     if (complexity === 'complex') {
-      // Prefer Flash / Pro capable models; keep Flash high so free/standard quotas succeed reliably
-      if (lower.includes('flash') && !lower.includes('lite')) score += 45;
-      else if (lower.includes('pro')) score += 40;
-      else if (lower.includes('lite')) score += 15;
-    } else {
       if (lower.includes('flash') && !lower.includes('lite')) score += 55;
       else if (lower.includes('lite')) score += 35;
+      else if (lower.includes('pro')) score += 25;
+    } else {
+      if (lower.includes('flash') && !lower.includes('lite')) score += 60;
+      else if (lower.includes('lite')) score += 45;
       else if (lower.includes('pro')) score += 15;
     }
+
+    // Slightly favor proven fast 3.7-flash / 3.5-flash-lite over slower reasoning-heavy variants
+    if (lower === 'gemini-3.7-flash') score += 25;
+    if (lower === 'gemini-3.5-flash-lite') score += 15;
 
     return score;
   };
@@ -160,7 +173,10 @@ export function selectRankedGeminiModels(
   const result: string[] = [];
 
   for (const preferred of [preferredModel, fallbackStandardModel]) {
-    if (preferred && uniqueEligible.includes(preferred) && !result.includes(preferred)) {
+    if (!preferred) continue;
+    // Do not force legacy 2.5 defaults ahead of modern Gemini 3+ models when 3+ is available
+    if (hasModernGemini3 && /^gemini-2\./.test(preferred)) continue;
+    if (uniqueEligible.includes(preferred) && !result.includes(preferred)) {
       result.push(preferred);
     }
   }
@@ -230,6 +246,7 @@ export class GeminiProviderAdapter implements AiProviderAdapter {
   private readonly enableModelDiscovery: boolean;
   private readonly fetchImpl: typeof fetch;
   private discoveredModelsCache: { models: string[]; fetchedAt: number } | null = null;
+  private readonly unavailableModels = new Map<string, number>();
 
   constructor(options: GeminiAdapterOptions = {}) {
     this.explicitApiKey = options.apiKey;
@@ -237,13 +254,23 @@ export class GeminiProviderAdapter implements AiProviderAdapter {
     this.standardModel =
       options.standardModel ??
       process.env.STORYCROWN_GEMINI_STANDARD_MODEL ??
-      'gemini-2.5-flash';
+      'gemini-3.7-flash';
     this.complexModel =
       options.complexModel ??
       process.env.STORYCROWN_GEMINI_COMPLEX_MODEL ??
-      'gemini-2.5-pro';
+      'gemini-3.7-flash';
     this.enableModelDiscovery = options.enableModelDiscovery ?? true;
     this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  private getActiveUnavailableSet(): Set<string> {
+    const now = Date.now();
+    const active = new Set<string>();
+    this.unavailableModels.forEach((expiresAt, model) => {
+      if (expiresAt > now) active.add(model);
+      else this.unavailableModels.delete(model);
+    });
+    return active;
   }
 
   private getApiKey(): string | undefined {
@@ -369,6 +396,7 @@ export class GeminiProviderAdapter implements AiProviderAdapter {
       complexity,
       complexity === 'complex' ? this.complexModel : this.standardModel,
       this.standardModel,
+      this.getActiveUnavailableSet(),
     );
 
     return ranked.length > 0 ? ranked : fallbackChain;
@@ -596,7 +624,8 @@ export class GeminiProviderAdapter implements AiProviderAdapter {
     };
 
     if (diag.httpStatus === 404 || diag.providerStatus === 'NOT_FOUND') {
-      // Invalidate cache so next request re-queries `/v1beta/models`
+      // Negatively cache unavailable/deprecated model so future requests never waste time on it
+      this.unavailableModels.set(model, Date.now() + UNAVAILABLE_MODEL_TTL_MS);
       this.discoveredModelsCache = null;
       throw new StoryCrownAiError('MODEL_UNAVAILABLE', {
         provider: this.id,

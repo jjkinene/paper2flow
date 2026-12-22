@@ -211,6 +211,8 @@ export interface AiGatewayResult<T> {
 export interface ExtractDocumentInput {
   files: AiFilePart[];
   pageCount?: number;
+  /** Optional 1-based page numbers represented by this extraction batch (for multi-page chunking). */
+  pageNumbers?: number[];
   hintLanguage?: string;
 }
 

@@ -144,6 +144,7 @@ export interface DocumentJobStore {
     jobId: string,
     to: DocumentJobState,
     updates?: {
+      progress?: number;
       errorCategory?: string | null;
       errorMessage?: string | null;
       canRetry?: boolean;

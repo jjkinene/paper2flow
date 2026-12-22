@@ -101,6 +101,7 @@ export class InMemoryDocumentJobStore implements DocumentJobStore {
     jobId: string,
     to: DocumentJobState,
     updates?: {
+      progress?: number;
       errorCategory?: string | null;
       errorMessage?: string | null;
       canRetry?: boolean;
@@ -120,7 +121,7 @@ export class InMemoryDocumentJobStore implements DocumentJobStore {
     const updated: DocumentJobRecord = {
       ...job,
       status: to,
-      progress: JOB_STATE_PROGRESS[to],
+      progress: updates?.progress !== undefined ? updates.progress : JOB_STATE_PROGRESS[to],
       errorCategory: updates?.errorCategory !== undefined ? updates.errorCategory : job.errorCategory,
       errorMessage: updates?.errorMessage !== undefined ? updates.errorMessage : job.errorMessage,
       canRetry: updates?.canRetry !== undefined ? updates.canRetry : job.canRetry,
@@ -400,6 +401,7 @@ export class SupabaseDocumentJobStore implements DocumentJobStore {
     jobId: string,
     to: DocumentJobState,
     updates?: {
+      progress?: number;
       errorCategory?: string | null;
       errorMessage?: string | null;
       canRetry?: boolean;
@@ -419,7 +421,7 @@ export class SupabaseDocumentJobStore implements DocumentJobStore {
     const isTerminal = to === 'awaiting_review' || to === 'completed';
     const patch: Record<string, unknown> = {
       status: to,
-      progress: JOB_STATE_PROGRESS[to],
+      progress: updates?.progress !== undefined ? updates.progress : JOB_STATE_PROGRESS[to],
       updated_at: now,
     };
     if (updates?.errorCategory !== undefined) patch.error_category = updates.errorCategory;

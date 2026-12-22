@@ -19,12 +19,12 @@ export interface AiQuotaPolicy {
 }
 
 export const DEFAULT_AI_QUOTA_POLICY: Readonly<AiQuotaPolicy> = Object.freeze({
-  dailyMaxOperations: 100,
-  monthlyMaxOperations: 1_000,
-  dailyMaxCostUsd: 10.0,
-  monthlyMaxCostUsd: 100.0,
+  dailyMaxOperations: 250,
+  monthlyMaxOperations: 2_500,
+  dailyMaxCostUsd: 15.0,
+  monthlyMaxCostUsd: 150.0,
   burstWindowMinutes: 10,
-  burstMaxOperations: 20,
+  burstMaxOperations: 50,
 });
 
 function parsePositiveNumber(raw: string | undefined, fallback: number): number {
