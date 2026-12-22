@@ -46,6 +46,7 @@ export interface NormalizedAuthError {
   message: string;
   canResendConfirmation?: boolean;
   isExpiredLink?: boolean;
+  isEmailDeliveryError?: boolean;
 }
 
 /**
@@ -131,6 +132,21 @@ export function mapSupabaseAuthError(
     return {
       message: 'This verification or recovery link has expired. Request a new link and open it in the same browser.',
       isExpiredLink: true,
+    };
+  }
+
+  if (
+    code === 'unexpected_failure' ||
+    lower.includes('error sending confirmation email') ||
+    lower.includes('error sending recovery email') ||
+    lower.includes('error sending magic link')
+  ) {
+    return {
+      message:
+        context === 'recovery'
+          ? 'We could not send the password recovery email because the email delivery service returned an error. Please try again shortly or contact support.'
+          : 'We could not send your confirmation email because the email delivery service returned an error. Please try again shortly or contact support.',
+      isEmailDeliveryError: true,
     };
   }
 

@@ -114,4 +114,18 @@ test('enforces clear password requirements and accurately maps Supabase Auth err
     'recovery',
   );
   assert.match(rateLimited.message, /wait a minute/i);
+
+  const smtpSignupFail = mapSupabaseAuthError(
+    { code: 'unexpected_failure', message: 'Error sending confirmation email' },
+    'signup',
+  );
+  assert.equal(smtpSignupFail.isEmailDeliveryError, true);
+  assert.match(smtpSignupFail.message, /email delivery service/i);
+
+  const smtpRecoveryFail = mapSupabaseAuthError(
+    { code: 'unexpected_failure', message: 'Error sending recovery email' },
+    'recovery',
+  );
+  assert.equal(smtpRecoveryFail.isEmailDeliveryError, true);
+  assert.match(smtpRecoveryFail.message, /password recovery email/i);
 });
