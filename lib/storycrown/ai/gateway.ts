@@ -57,8 +57,8 @@ import {
 import { GeminiProviderAdapter } from './adapters/gemini';
 import { OpenAiProviderAdapter } from './adapters/openai';
 
-const INITIAL_OUTPUT_TOKENS = 4096;
-const RETRY_OUTPUT_TOKENS = 8192;
+const INITIAL_OUTPUT_TOKENS = 8192;
+const RETRY_OUTPUT_TOKENS = 16384;
 const MAX_ATTEMPTS_PER_CANDIDATE = 2;
 
 const ALLOWED_DOCUMENT_MIMES = new Set([
@@ -550,8 +550,27 @@ export class StoryCrownAiGateway {
     // 6. Execute across live model candidates & fallback providers
     let totalRetries = 0;
     let lastError: StoryCrownAiError = new StoryCrownAiError('PROVIDER_UNAVAILABLE');
+    let primaryProviderError: StoryCrownAiError | null = null;
     let lastProvider: AiProviderId = executionCandidates[0].provider;
     let lastModel: string = executionCandidates[0].model;
+    const primaryProviderId: AiProviderId = executionCandidates[0].provider;
+    const discoveredModels = Array.from(
+      new Set(
+        executionCandidates
+          .filter((c) => c.provider === primaryProviderId)
+          .map((c) => c.model),
+      ),
+    );
+    const attemptDiagnostics: Array<{
+      provider: AiProviderId;
+      model: string;
+      category: StoryCrownAiError['category'];
+      httpStatus?: number;
+      providerStatus?: string;
+      providerCode?: string;
+      reason?: string;
+      providerMessage?: string;
+    }> = [];
     const failedConfigProviders = new Set<AiProviderId>();
 
     for (let candidateIdx = 0; candidateIdx < executionCandidates.length; candidateIdx += 1) {
@@ -637,6 +656,19 @@ export class StoryCrownAiGateway {
                   retryable: false,
                 });
           lastError = aiError;
+          if (candidate.provider === primaryProviderId) {
+            primaryProviderError = aiError;
+          }
+          attemptDiagnostics.push({
+            provider: candidate.provider,
+            model: candidate.model,
+            category: aiError.category,
+            httpStatus: aiError.diagnostic?.httpStatus,
+            providerStatus: aiError.diagnostic?.providerStatus,
+            providerCode: aiError.diagnostic?.providerCode,
+            reason: aiError.diagnostic?.reason,
+            providerMessage: aiError.diagnostic?.providerMessage,
+          });
 
           // If one provider has bad/expired credentials, skip its remaining models
           // and try the next distinct fallback provider (if any), rather than retrying it.
@@ -647,6 +679,17 @@ export class StoryCrownAiGateway {
 
           // Never retry refusals, invalid documents, or schema violations across providers
           if (!aiError.retryable) {
+            const enrichedFatal = new StoryCrownAiError(aiError.category, {
+              provider: candidate.provider,
+              model: candidate.model,
+              retryable: false,
+              message: aiError.message,
+              diagnostic: {
+                ...(aiError.diagnostic ?? {}),
+                discoveredModels,
+                attempts: attemptDiagnostics,
+              },
+            });
             await this.telemetryStore.recordOperation({
               requestId,
               jobId: params.context.jobId ?? null,
@@ -666,10 +709,10 @@ export class StoryCrownAiGateway {
               durationMs: Date.now() - startedAt,
               retries: totalRetries,
               success: false,
-              errorCategory: aiError.category,
+              errorCategory: enrichedFatal.category,
               confidenceMetrics: null,
             });
-            throw aiError;
+            throw enrichedFatal;
           }
 
           // Immediately move to the next candidate model/provider on 404 MODEL_UNAVAILABLE or 429 RATE_LIMITED
@@ -688,6 +731,30 @@ export class StoryCrownAiGateway {
       }
     }
 
+    // Do NOT allow a misconfigured fallback provider (e.g. expired OpenAI fallback key)
+    // to mask the primary provider's real failure category and retryability.
+    const authoritativeError =
+      primaryProviderError &&
+      lastError.provider !== primaryProviderId &&
+      lastError.category === 'CONFIGURATION_ERROR'
+        ? primaryProviderError
+        : lastError;
+
+    const finalProvider = authoritativeError.provider ?? lastProvider;
+    const finalModel = authoritativeError.model ?? lastModel;
+
+    const finalError = new StoryCrownAiError(authoritativeError.category, {
+      provider: finalProvider,
+      model: finalModel,
+      retryable: authoritativeError.retryable,
+      message: authoritativeError.message,
+      diagnostic: {
+        ...(authoritativeError.diagnostic ?? {}),
+        discoveredModels,
+        attempts: attemptDiagnostics,
+      },
+    });
+
     await this.telemetryStore.recordOperation({
       requestId,
       jobId: params.context.jobId ?? null,
@@ -695,22 +762,22 @@ export class StoryCrownAiGateway {
       organizationId: params.context.organizationId ?? null,
       product: params.context.product,
       operation: params.capability,
-      provider: lastProvider,
-      model: lastModel,
+      provider: finalProvider,
+      model: finalModel,
       timestamp,
       documentId: params.context.documentId ?? null,
       fileCount,
       pageCount,
       inputTokens: estimatedTokens.inputTokens,
       outputTokens: 0,
-      estimatedCostUsd: calculateCostUsd(lastModel, estimatedTokens.inputTokens, 0),
+      estimatedCostUsd: calculateCostUsd(finalModel, estimatedTokens.inputTokens, 0),
       durationMs: Date.now() - startedAt,
       retries: totalRetries,
       success: false,
-      errorCategory: lastError.category,
+      errorCategory: finalError.category,
       confidenceMetrics: null,
     });
-    throw lastError;
+    throw finalError;
   }
 
   // -------------------------------------------------------------------------

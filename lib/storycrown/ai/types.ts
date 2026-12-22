@@ -53,12 +53,26 @@ const SAFE_USER_MESSAGES: Record<AiErrorCategory, string> = {
   INTERNAL_ERROR: 'Document processing failed unexpectedly. Please try again.',
 };
 
+export interface AiAttemptDiagnostic {
+  provider: AiProviderId;
+  model: string;
+  category: AiErrorCategory;
+  httpStatus?: number;
+  providerStatus?: string;
+  providerCode?: string;
+  reason?: string;
+  providerMessage?: string;
+}
+
 /** Strictly non-secret, non-PII diagnostic metadata for observability logs. */
 export interface AiErrorDiagnostic {
   httpStatus?: number;
   providerStatus?: string;
   providerCode?: string;
   reason?: string;
+  providerMessage?: string;
+  discoveredModels?: string[];
+  attempts?: AiAttemptDiagnostic[];
 }
 
 export class StoryCrownAiError extends Error {

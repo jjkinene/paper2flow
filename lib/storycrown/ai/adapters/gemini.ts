@@ -16,7 +16,7 @@ const MAX_CANDIDATE_MODELS = 3;
 interface GeminiCandidate {
   finishReason?: string;
   content?: {
-    parts?: Array<{ text?: string }>;
+    parts?: Array<{ text?: string; thought?: boolean }>;
   };
 }
 
@@ -73,6 +73,10 @@ const EXCLUDED_MODEL_SUBSTRINGS = [
   'learnlm',
   'gemma',
   'image-generation',
+  'deep-research',
+  'nano',
+  'customtools',
+  'thinking',
 ];
 
 function toBase64(bytes: Uint8Array): string {
@@ -170,6 +174,16 @@ export function selectRankedGeminiModels(
   return result;
 }
 
+function sanitizeProviderMessage(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  return raw
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED]')
+    .replace(/sk-[0-9A-Za-z_-]{10,}/g, '[REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 220);
+}
+
 function extractSafeErrorDiagnostic(
   httpStatus: number,
   rawPayload: GeminiApiErrorPayload | null,
@@ -181,13 +195,13 @@ function extractSafeErrorDiagnostic(
     providerStatus: typeof err?.status === 'string' ? err.status : undefined,
     providerCode: typeof err?.code === 'number' ? String(err.code) : undefined,
     reason,
-    message: typeof err?.message === 'string' ? err.message.slice(0, 240) : undefined,
+    message: sanitizeProviderMessage(typeof err?.message === 'string' ? err.message : undefined),
   };
 }
 
 function isSchemaParameterRejection(message: string | undefined): boolean {
   if (!message) return false;
-  return /response_?json_?schema|response_?schema|generation_?config|unknown name/i.test(message);
+  return /response_?json_?schema|response_?schema|generation_?config|unknown name|invalid json payload|schema/i.test(message);
 }
 
 function isApiKeyRejection(reason: string | undefined, message: string | undefined): boolean {
@@ -523,6 +537,7 @@ export class GeminiProviderAdapter implements AiProviderAdapter {
     }
 
     const rawText = (candidate.content?.parts ?? [])
+      .filter((part) => !part.thought)
       .map((part) => part.text ?? '')
       .join('')
       .trim();
@@ -577,6 +592,7 @@ export class GeminiProviderAdapter implements AiProviderAdapter {
       providerStatus: diag.providerStatus,
       providerCode: diag.providerCode,
       reason: diag.reason,
+      providerMessage: diag.message,
     };
 
     if (diag.httpStatus === 404 || diag.providerStatus === 'NOT_FOUND') {

@@ -410,3 +410,95 @@ test('Gemini adapter discovers live project models, cascades on 404/schema error
     (err) => err instanceof StoryCrownAiError && err.category === 'CONFIGURATION_ERROR' && err.retryable === false,
   );
 });
+
+test('ignores Gemini thought parts and never lets expired OpenAI fallback mask primary Gemini errors', async () => {
+  const thoughtFetch = async () => ({
+    ok: true,
+    status: 200,
+    async json() {
+      return {
+        modelVersion: 'gemini-3.8-flash-001',
+        candidates: [
+          {
+            finishReason: 'STOP',
+            content: {
+              parts: [
+                { thought: true, text: 'Let me think step by step about these fields...' },
+                { text: validExtractedJson() },
+              ],
+            },
+          },
+        ],
+        usageMetadata: { promptTokenCount: 1000, candidatesTokenCount: 400, totalTokenCount: 1400 },
+      };
+    },
+  });
+
+  const store = new InMemoryAiTelemetryStore();
+  const thinkingGemini = new GeminiProviderAdapter({
+    apiKey: 'live-key',
+    enableModelDiscovery: false,
+    fetchImpl: thoughtFetch,
+  });
+  const okGateway = new StoryCrownAiGateway({ adapters: [thinkingGemini], telemetryStore: store });
+  const okRes = await okGateway.extractDocument(
+    { files: [{ bytes: samplePdfBytes, mimeType: 'application/pdf' }] },
+    { userId: 'user-think', product: 'paper2flow', documentId: 'doc-think' },
+  );
+  assert.equal(okRes.data.fields.length, 2);
+
+  // Primary Gemini hits 429 RATE_LIMITED; fallback OpenAI fails with 401 expired_secret_key.
+  // Gateway MUST report Gemini's RATE_LIMITED (retryable=true) and record ALL attempt diagnostics.
+  const rateLimitedGemini = {
+    id: 'gemini',
+    isConfigured: () => true,
+    defaultModelFor: () => 'gemini-3.8-flash',
+    async executeJsonTask() {
+      throw new StoryCrownAiError('RATE_LIMITED', {
+        provider: 'gemini',
+        model: 'gemini-3.8-flash',
+        retryable: true,
+        diagnostic: { httpStatus: 429, providerStatus: 'RESOURCE_EXHAUSTED', providerMessage: 'Quota exceeded' },
+      });
+    },
+  };
+  const expiredOpenAi = {
+    id: 'openai',
+    isConfigured: () => true,
+    defaultModelFor: () => 'gpt-4o',
+    async executeJsonTask() {
+      throw new StoryCrownAiError('CONFIGURATION_ERROR', {
+        provider: 'openai',
+        model: 'gpt-4o',
+        retryable: false,
+        diagnostic: { httpStatus: 401, providerCode: 'expired_secret_key' },
+      });
+    },
+  };
+
+  const maskedCheckGateway = new StoryCrownAiGateway({
+    adapters: [rateLimitedGemini, expiredOpenAi],
+    telemetryStore: store,
+    defaultProvider: 'gemini',
+  });
+
+  await assert.rejects(
+    () =>
+      maskedCheckGateway.extractDocument(
+        { files: [{ bytes: samplePdfBytes, mimeType: 'application/pdf' }] },
+        { userId: 'user-mask', product: 'paper2flow', documentId: 'doc-mask' },
+      ),
+    (err) => {
+      assert.ok(err instanceof StoryCrownAiError);
+      assert.equal(err.category, 'RATE_LIMITED');
+      assert.equal(err.provider, 'gemini');
+      assert.equal(err.retryable, true);
+      assert.equal(err.diagnostic.attempts.length, 2);
+      assert.equal(err.diagnostic.attempts[0].provider, 'gemini');
+      assert.equal(err.diagnostic.attempts[0].httpStatus, 429);
+      assert.equal(err.diagnostic.attempts[1].provider, 'openai');
+      assert.equal(err.diagnostic.attempts[1].providerCode, 'expired_secret_key');
+      return true;
+    },
+  );
+});
