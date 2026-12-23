@@ -60,7 +60,8 @@ import { OpenAiProviderAdapter } from './adapters/openai';
 const INITIAL_OUTPUT_TOKENS = 8192;
 const RETRY_OUTPUT_TOKENS = 16384;
 const MAX_ATTEMPTS_PER_CANDIDATE = 2;
-const PER_ATTEMPT_TIMEOUT_MS = 35_000;
+const PER_ATTEMPT_TIMEOUT_MS = 28_000;
+const FAILED_CONFIG_PROVIDER_TTL_MS = 10 * 60 * 1000; // 10 minutes circuit breaker for expired fallback keys
 
 function buildAttemptSignal(outerSignal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
   const attemptTimeout = AbortSignal.timeout(timeoutMs);
@@ -357,6 +358,7 @@ export class StoryCrownAiGateway {
   private readonly confidenceThresholds: ConfidenceThresholds;
   private readonly defaultProvider?: AiProviderId;
   private readonly enableFallback: boolean;
+  private readonly failedConfigProviderUntil = new Map<AiProviderId, number>();
 
   constructor(options: StoryCrownAiGatewayOptions) {
     this.adapters = options.adapters;
@@ -582,6 +584,19 @@ export class StoryCrownAiGateway {
       providerMessage?: string;
     }> = [];
     const failedConfigProviders = new Set<AiProviderId>();
+    const nowMs = Date.now();
+    this.failedConfigProviderUntil.forEach((expiresAt, providerId) => {
+      if (expiresAt > nowMs && providerId !== primaryProviderId) {
+        failedConfigProviders.add(providerId);
+      } else if (expiresAt <= nowMs) {
+        this.failedConfigProviderUntil.delete(providerId);
+      }
+    });
+
+    const candidateCountByProvider = new Map<AiProviderId, number>();
+    for (const c of executionCandidates) {
+      candidateCountByProvider.set(c.provider, (candidateCountByProvider.get(c.provider) ?? 0) + 1);
+    }
 
     for (let candidateIdx = 0; candidateIdx < executionCandidates.length; candidateIdx += 1) {
       const candidate = executionCandidates[candidateIdx];
@@ -691,9 +706,16 @@ export class StoryCrownAiGateway {
           });
 
           // If one provider has bad/expired credentials, skip its remaining models
-          // and try the next distinct fallback provider (if any), rather than retrying it.
+          // and remember it for 10 minutes if it is a fallback provider so later batches
+          // do not waste roundtrips on an expired key.
           if (aiError.category === 'CONFIGURATION_ERROR') {
             failedConfigProviders.add(candidate.provider);
+            if (candidate.provider !== primaryProviderId) {
+              this.failedConfigProviderUntil.set(
+                candidate.provider,
+                Date.now() + FAILED_CONFIG_PROVIDER_TTL_MS,
+              );
+            }
             break;
           }
 
@@ -735,17 +757,21 @@ export class StoryCrownAiGateway {
             throw enrichedFatal;
           }
 
-          // Immediately move to the next candidate model/provider on 404 MODEL_UNAVAILABLE,
-          // 429 RATE_LIMITED, or per-attempt TIMEOUT (do not burn another 35s on a stalled model!)
+          // Immediately move to the next distinct model/provider on 404 MODEL_UNAVAILABLE,
+          // 429 RATE_LIMITED, per-attempt TIMEOUT, or 503 PROVIDER_UNAVAILABLE when alternative
+          // models exist on the same provider (avoid hammering a congested 503 model back-to-back!).
+          const hasSiblingModelOnProvider =
+            (candidateCountByProvider.get(candidate.provider) ?? 1) > 1;
           if (
             aiError.category === 'MODEL_UNAVAILABLE' ||
             aiError.category === 'RATE_LIMITED' ||
-            aiError.category === 'TIMEOUT'
+            aiError.category === 'TIMEOUT' ||
+            (aiError.category === 'PROVIDER_UNAVAILABLE' && hasSiblingModelOnProvider)
           ) {
             break;
           }
 
-          // Transient error (INCOMPLETE, TIMEOUT, 5xx): retry same candidate once with higher token budget
+          // Retry same candidate once (e.g. INCOMPLETE with higher token budget, or single-model provider outage)
           const shouldRetrySameCandidate = attempt + 1 < MAX_ATTEMPTS_PER_CANDIDATE;
           if (shouldRetrySameCandidate) {
             continue;

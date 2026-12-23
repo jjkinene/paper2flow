@@ -37,8 +37,8 @@ export const DEFAULT_PAGES_PER_BATCH = 2;
 const SINGLE_SHOT_MAX_PAGES = 2;
 const SINGLE_SHOT_MAX_BYTES = 2 * 1024 * 1024; // 2 MB
 const HEAVY_PAGE_BYTES_THRESHOLD = 1_200_000; // > 1.2 MB/page -> 1 page per batch
-const MAX_RENDERED_PAGE_EDGE_PX = 1800;
-const PDF_RENDER_DPI = 144; // 2.0x PDF user units
+const MAX_RENDERED_PAGE_EDGE_PX = 1500;
+const PDF_RENDER_DPI = 120; // Crisp legible form text/checkboxes with ~45% smaller payload for faster AI inference
 const NATIVE_PDF_FALLBACK_MAX_BYTES = 10 * 1024 * 1024; // 10 MB safe inline PDF fallback limit
 
 export interface ExtractionBatchPlan {
@@ -168,7 +168,7 @@ export async function renderPdfPageBatchToImages(
         });
         await renderTask.promise;
 
-        const jpegBuf = canvas.toBuffer('image/jpeg', 85);
+        const jpegBuf = canvas.toBuffer('image/jpeg', 80);
         parts.push({
           bytes: new Uint8Array(jpegBuf),
           mimeType: 'image/jpeg',

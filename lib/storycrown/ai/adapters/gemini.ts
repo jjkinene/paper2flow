@@ -12,7 +12,8 @@ import {
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 const MODEL_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const UNAVAILABLE_MODEL_TTL_MS = 60 * 60 * 1000; // 60 minutes negative cache for 404 models
-const MAX_CANDIDATE_MODELS = 4;
+const OVERLOADED_MODEL_TTL_MS = 90 * 1000; // 90 seconds health-aware demotion for 503 high-demand models
+const MAX_CANDIDATE_MODELS = 6;
 
 interface GeminiCandidate {
   finishReason?: string;
@@ -111,6 +112,7 @@ export function selectRankedGeminiModels(
   preferredModel?: string,
   fallbackStandardModel?: string,
   excludedUnavailable?: ReadonlySet<string>,
+  demotedOverloaded?: ReadonlySet<string>,
 ): string[] {
   const eligible = availableModelIds
     .map((name) => name.replace(/^models\//, '').trim())
@@ -154,36 +156,72 @@ export function selectRankedGeminiModels(
     // Prefer proven low-latency Flash models first for reliable serverless PDF extraction
     if (complexity === 'complex') {
       if (lower.includes('flash') && !lower.includes('lite')) score += 55;
-      else if (lower.includes('lite')) score += 35;
+      else if (lower.includes('lite')) score += 45;
       else if (lower.includes('pro')) score += 25;
     } else {
       if (lower.includes('flash') && !lower.includes('lite')) score += 60;
-      else if (lower.includes('lite')) score += 45;
+      else if (lower.includes('lite')) score += 52;
       else if (lower.includes('pro')) score += 15;
     }
 
     // Slightly favor proven fast 3.7-flash / 3.5-flash-lite over slower reasoning-heavy variants
     if (lower === 'gemini-3.7-flash') score += 25;
-    if (lower === 'gemini-3.5-flash-lite') score += 15;
+    if (lower === 'gemini-3.5-flash-lite') score += 25;
+
+    // Demote models that recently returned HTTP 503 UNAVAILABLE ("experiencing high demand")
+    if (demotedOverloaded?.has(id)) {
+      score -= 500;
+    }
 
     return score;
   };
 
   const ranked = [...uniqueEligible].sort((a, b) => scoreModel(b) - scoreModel(a));
-  const result: string[] = [];
 
+  // Partition into healthy vs recently-overloaded (503) models, and within healthy
+  // interleave Flash + Flash-Lite + Pro tiers so congested flagship Flash siblings
+  // NEVER starve high-capacity Flash-Lite or Pro models out of the candidate pool.
+  const healthy = ranked.filter((id) => !demotedOverloaded?.has(id));
+  const overloaded = ranked.filter((id) => demotedOverloaded?.has(id));
+
+  const healthyFlash = healthy.filter((id) => {
+    const l = id.toLowerCase();
+    return l.includes('flash') && !l.includes('lite');
+  });
+  const healthyLite = healthy.filter((id) => id.toLowerCase().includes('lite'));
+  const healthyOther = healthy.filter((id) => {
+    const l = id.toLowerCase();
+    return !l.includes('flash') && !l.includes('lite');
+  });
+
+  const result: string[] = [];
+  const pushUnique = (id: string | undefined) => {
+    if (!id) return;
+    if (!result.includes(id) && result.length < MAX_CANDIDATE_MODELS) {
+      result.push(id);
+    }
+  };
+
+  // Respect explicit non-legacy preferred model first ONLY when healthy (not 503-overloaded)
   for (const preferred of [preferredModel, fallbackStandardModel]) {
     if (!preferred) continue;
-    // Do not force legacy 2.5 defaults ahead of modern Gemini 3+ models when 3+ is available
     if (hasModernGemini3 && /^gemini-2\./.test(preferred)) continue;
-    if (uniqueEligible.includes(preferred) && !result.includes(preferred)) {
-      result.push(preferred);
+    if (healthy.includes(preferred)) {
+      pushUnique(preferred);
+      break;
     }
   }
-  for (const model of ranked) {
-    if (!result.includes(model)) {
-      result.push(model);
-    }
+
+  // Guarantee top Flash AND top Flash-Lite are both right at the front of the chain
+  pushUnique(healthyFlash[0]);
+  pushUnique(healthyLite[0]);
+  pushUnique(healthyFlash[1]);
+  pushUnique(healthyLite[1]);
+  pushUnique(healthyOther[0]);
+
+  // Fill remaining slots with highest-scored remaining healthy models, then overloaded as last resort
+  for (const id of [...healthy, ...overloaded]) {
+    pushUnique(id);
     if (result.length >= MAX_CANDIDATE_MODELS) break;
   }
 
@@ -220,6 +258,27 @@ function isSchemaParameterRejection(message: string | undefined): boolean {
   return /response_?json_?schema|response_?schema|generation_?config|unknown name|invalid json payload|schema/i.test(message);
 }
 
+function isThinkingConfigRejection(message: string | undefined): boolean {
+  if (!message) return false;
+  return /thinking_?config|thinking_?level|thinking_?budget|include_?thoughts|thinking/i.test(message);
+}
+
+/**
+ * Minimize hidden reasoning ("thinking") latency on Gemini 3.x / 2.5 Flash models
+ * for structured JSON form extraction so requests finish in seconds instead of
+ * timing out at 30-35s generating hidden thought tokens.
+ */
+export function buildThinkingConfigForModel(model: string): Record<string, unknown> | undefined {
+  const lower = model.toLowerCase();
+  if (/^gemini-[3-9]\b/.test(lower)) {
+    return { thinkingLevel: 'MINIMAL', includeThoughts: false };
+  }
+  if (/^gemini-2\.5-flash/.test(lower)) {
+    return { thinkingBudget: 0 };
+  }
+  return undefined;
+}
+
 function isApiKeyRejection(reason: string | undefined, message: string | undefined): boolean {
   if (reason && /API_KEY_INVALID|API_KEY_SERVICE_BLOCKED|BILLING/i.test(reason)) return true;
   if (message && /api key not valid|api_key_invalid|permission denied|billing/i.test(message)) {
@@ -247,6 +306,7 @@ export class GeminiProviderAdapter implements AiProviderAdapter {
   private readonly fetchImpl: typeof fetch;
   private discoveredModelsCache: { models: string[]; fetchedAt: number } | null = null;
   private readonly unavailableModels = new Map<string, number>();
+  private readonly overloadedModels = new Map<string, number>();
 
   constructor(options: GeminiAdapterOptions = {}) {
     this.explicitApiKey = options.apiKey;
@@ -269,6 +329,16 @@ export class GeminiProviderAdapter implements AiProviderAdapter {
     this.unavailableModels.forEach((expiresAt, model) => {
       if (expiresAt > now) active.add(model);
       else this.unavailableModels.delete(model);
+    });
+    return active;
+  }
+
+  private getActiveOverloadedSet(): Set<string> {
+    const now = Date.now();
+    const active = new Set<string>();
+    this.overloadedModels.forEach((expiresAt, model) => {
+      if (expiresAt > now) active.add(model);
+      else this.overloadedModels.delete(model);
     });
     return active;
   }
@@ -397,6 +467,7 @@ export class GeminiProviderAdapter implements AiProviderAdapter {
       complexity === 'complex' ? this.complexModel : this.standardModel,
       this.standardModel,
       this.getActiveUnavailableSet(),
+      this.getActiveOverloadedSet(),
     );
 
     return ranked.length > 0 ? ranked : fallbackChain;
@@ -405,7 +476,7 @@ export class GeminiProviderAdapter implements AiProviderAdapter {
   private async sendGenerateContent(
     request: AiJsonTaskRequest,
     apiKey: string,
-    includeJsonSchema: boolean,
+    options: { includeJsonSchema: boolean; includeThinkingConfig: boolean },
   ): Promise<{ response: Response }> {
     const parts: Array<Record<string, unknown>> = [{ text: request.userPrompt }];
     for (const file of request.files ?? []) {
@@ -422,8 +493,14 @@ export class GeminiProviderAdapter implements AiProviderAdapter {
       maxOutputTokens: request.maxOutputTokens,
       temperature: request.temperature ?? 0.1,
     };
-    if (includeJsonSchema && request.jsonSchema) {
+    if (options.includeJsonSchema && request.jsonSchema) {
       generationConfig.responseJsonSchema = request.jsonSchema;
+    }
+    if (options.includeThinkingConfig) {
+      const thinkingConfig = buildThinkingConfigForModel(request.model);
+      if (thinkingConfig) {
+        generationConfig.thinkingConfig = thinkingConfig;
+      }
     }
 
     const body = {
@@ -482,11 +559,16 @@ export class GeminiProviderAdapter implements AiProviderAdapter {
       });
     }
 
-    let { response } = await this.sendGenerateContent(request, apiKey, Boolean(request.jsonSchema));
+    let includeJsonSchema = Boolean(request.jsonSchema);
+    let includeThinkingConfig = Boolean(buildThinkingConfigForModel(request.model));
+    let { response } = await this.sendGenerateContent(request, apiKey, {
+      includeJsonSchema,
+      includeThinkingConfig,
+    });
 
-    // If a specific Gemini model rejects `responseJsonSchema` with 400 INVALID_ARGUMENT,
-    // gracefully retry once using `responseMimeType: 'application/json'` (Zod validates output).
-    if (!response.ok && response.status === 400 && request.jsonSchema) {
+    // If a specific Gemini model rejects `thinkingConfig` or `responseJsonSchema` with
+    // 400 INVALID_ARGUMENT, degrade gracefully (up to 2 times) while preserving strict Zod validation.
+    for (let compatRetry = 0; compatRetry < 2 && !response.ok && response.status === 400; compatRetry += 1) {
       let errPayload: GeminiApiErrorPayload | null = null;
       try {
         errPayload = (await response.json()) as GeminiApiErrorPayload;
@@ -494,13 +576,28 @@ export class GeminiProviderAdapter implements AiProviderAdapter {
         errPayload = null;
       }
       const diag = extractSafeErrorDiagnostic(response.status, errPayload);
-      if (isSchemaParameterRejection(diag.message)) {
+      if (includeThinkingConfig && isThinkingConfigRejection(diag.message)) {
+        console.warn('StoryCrown Gemini thinkingConfig rejected; retrying with model default thinking:', {
+          model: request.model,
+          httpStatus: diag.httpStatus,
+          providerStatus: diag.providerStatus,
+        });
+        includeThinkingConfig = false;
+        ({ response } = await this.sendGenerateContent(request, apiKey, {
+          includeJsonSchema,
+          includeThinkingConfig,
+        }));
+      } else if (includeJsonSchema && isSchemaParameterRejection(diag.message)) {
         console.warn('StoryCrown Gemini schema param rejected; retrying with JSON MIME mode:', {
           model: request.model,
           httpStatus: diag.httpStatus,
           providerStatus: diag.providerStatus,
         });
-        ({ response } = await this.sendGenerateContent(request, apiKey, false));
+        includeJsonSchema = false;
+        ({ response } = await this.sendGenerateContent(request, apiKey, {
+          includeJsonSchema,
+          includeThinkingConfig,
+        }));
       } else {
         this.throwClassifiedHttpError(request.model, diag);
       }
@@ -664,6 +761,12 @@ export class GeminiProviderAdapter implements AiProviderAdapter {
         retryable: false,
         diagnostic: safeDiag,
       });
+    }
+
+    if (diag.httpStatus === 503 || diag.providerStatus === 'UNAVAILABLE') {
+      // Health-aware demotion: move congested 503 model to the back of the chain for 90s
+      // so subsequent pages in a multi-page job route immediately to healthy models.
+      this.overloadedModels.set(model, Date.now() + OVERLOADED_MODEL_TTL_MS);
     }
 
     throw new StoryCrownAiError('PROVIDER_UNAVAILABLE', {

@@ -5,7 +5,11 @@ const { registerTsLoader } = require('./_ts-loader.cjs');
 registerTsLoader();
 
 const { StoryCrownAiGateway } = require('../lib/storycrown/ai/gateway.ts');
-const { GeminiProviderAdapter, selectRankedGeminiModels } = require('../lib/storycrown/ai/adapters/gemini.ts');
+const {
+  GeminiProviderAdapter,
+  selectRankedGeminiModels,
+  buildThinkingConfigForModel,
+} = require('../lib/storycrown/ai/adapters/gemini.ts');
 const { InMemoryAiTelemetryStore } = require('../lib/storycrown/ai/usage-meter.ts');
 const { calculateCostUsd, compareModelCosts } = require('../lib/storycrown/ai/pricing.ts');
 const { StoryCrownAiError } = require('../lib/storycrown/ai/types.ts');
@@ -503,4 +507,150 @@ test('ignores Gemini thought parts and never lets expired OpenAI fallback mask p
       return true;
     },
   );
+});
+
+test('interleaves Flash-Lite ahead of congested Flash siblings, uses minimal thinkingConfig with 400 fallback, and cascades immediately on 503', async () => {
+  // 1. Even when 4 flagship Flash models exist, Flash-Lite MUST appear in slot #2 (never starved!)
+  const ranked = selectRankedGeminiModels(
+    [
+      'models/gemini-3.8-flash',
+      'models/gemini-3.7-flash',
+      'models/gemini-3.6-flash',
+      'models/gemini-3.5-flash',
+      'models/gemini-3.5-flash-lite',
+      'models/gemini-3.5-pro',
+    ],
+    'complex',
+    'gemini-3.7-flash',
+    'gemini-3.7-flash',
+  );
+  assert.equal(ranked[0], 'gemini-3.7-flash');
+  assert.equal(ranked[1], 'gemini-3.5-flash-lite', 'Flash-Lite must be interleaved at index 1 so high-demand Flash spikes cascade immediately to Flash-Lite');
+  assert.ok(ranked.includes('gemini-3.5-pro'));
+
+  // 2. When 3.7-flash is marked 503-overloaded, healthy Flash / Flash-Lite rank ahead of it
+  const after503 = selectRankedGeminiModels(
+    [
+      'models/gemini-3.7-flash',
+      'models/gemini-3.5-flash-lite',
+      'models/gemini-3.8-flash',
+    ],
+    'complex',
+    'gemini-3.7-flash',
+    'gemini-3.7-flash',
+    undefined,
+    new Set(['gemini-3.7-flash']),
+  );
+  assert.notEqual(after503[0], 'gemini-3.7-flash');
+  assert.equal(after503[after503.length - 1], 'gemini-3.7-flash');
+
+  // 3. buildThinkingConfigForModel sets MINIMAL for Gemini 3.x and budget 0 for 2.5 Flash
+  assert.deepEqual(buildThinkingConfigForModel('gemini-3.7-flash'), {
+    thinkingLevel: 'MINIMAL',
+    includeThoughts: false,
+  });
+  assert.deepEqual(buildThinkingConfigForModel('gemini-2.5-flash'), {
+    thinkingBudget: 0,
+  });
+
+  // 4. End-to-end: 3.7-flash returns 503 -> cascades IMMEDIATELY (zero duplicate 503 retry!)
+  //    to 3.5-flash-lite; 3.5-flash-lite rejects thinkingConfig once -> retries without thinkingConfig & succeeds;
+  //    then next call hits 3.5-flash-lite / 3.8-flash FIRST without touching overloaded 3.7-flash!
+  const calledModels = [];
+  let rejectedThinkingOnce = false;
+  const fakeFetch = async (url, init) => {
+    const u = String(url);
+    if (init.method === 'GET' && u.includes('/models?')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            models: [
+              { name: 'models/gemini-3.7-flash', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/gemini-3.6-flash', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/gemini-3.5-flash', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/gemini-3.5-flash-lite', supportedGenerationMethods: ['generateContent'] },
+            ],
+          };
+        },
+      };
+    }
+
+    const match = u.match(/models\/([^:]+):generateContent/);
+    const model = match ? decodeURIComponent(match[1]) : 'unknown';
+    const body = JSON.parse(init.body);
+    calledModels.push({ model, hasThinkingConfig: Boolean(body.generationConfig.thinkingConfig) });
+
+    if (model === 'gemini-3.7-flash') {
+      return {
+        ok: false,
+        status: 503,
+        async json() {
+          return {
+            error: {
+              code: 503,
+              status: 'UNAVAILABLE',
+              message: 'This model is currently experiencing high demand.',
+            },
+          };
+        },
+      };
+    }
+
+    if (model === 'gemini-3.5-flash-lite' && body.generationConfig.thinkingConfig && !rejectedThinkingOnce) {
+      rejectedThinkingOnce = true;
+      return {
+        ok: false,
+        status: 400,
+        async json() {
+          return {
+            error: {
+              code: 400,
+              status: 'INVALID_ARGUMENT',
+              message: 'Unknown name "thinkingLevel" in thinkingConfig',
+            },
+          };
+        },
+      };
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          modelVersion: `${model}-001`,
+          candidates: [{ finishReason: 'STOP', content: { parts: [{ text: validExtractedJson() }] } }],
+          usageMetadata: { promptTokenCount: 1200, candidatesTokenCount: 300, totalTokenCount: 1500 },
+        };
+      },
+    };
+  };
+
+  const store = new InMemoryAiTelemetryStore();
+  const gemini = new GeminiProviderAdapter({ apiKey: 'live-key', fetchImpl: fakeFetch });
+  const gateway = new StoryCrownAiGateway({ adapters: [gemini], telemetryStore: store });
+
+  // Batch 1: tries 3.7-flash ONCE (gets 503), immediately cascades to 3.5-flash-lite, handles thinkingConfig 400, succeeds!
+  const res1 = await gateway.extractDocument(
+    { files: [{ bytes: samplePdfBytes, mimeType: 'application/pdf' }], pageCount: 2 },
+    { userId: 'u-503', product: 'paper2flow', documentId: 'doc-503' },
+  );
+  assert.equal(res1.telemetry.model, 'gemini-3.5-flash-lite');
+  const flash37CallsBatch1 = calledModels.filter((c) => c.model === 'gemini-3.7-flash');
+  assert.equal(flash37CallsBatch1.length, 1, 'must NOT hammer a 503 model twice back-to-back when other models exist');
+  assert.equal(flash37CallsBatch1[0].hasThinkingConfig, true);
+
+  // Batch 2: 3.7-flash is demoted for 90s so Batch 2 does NOT call 3.7-flash at all!
+  const prevLen = calledModels.length;
+  const res2 = await gateway.extractDocument(
+    { files: [{ bytes: samplePdfBytes, mimeType: 'application/pdf' }], pageCount: 2 },
+    { userId: 'u-503', product: 'paper2flow', documentId: 'doc-503' },
+  );
+  const batch2Calls = calledModels.slice(prevLen);
+  assert.equal(batch2Calls.length, 1);
+  assert.notEqual(batch2Calls[0].model, 'gemini-3.7-flash');
+  assert.equal(res2.data.fields.length, 2);
 });

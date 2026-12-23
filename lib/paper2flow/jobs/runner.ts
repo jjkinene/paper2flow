@@ -93,7 +93,7 @@ interface StoredBatchCheckpoint {
 }
 
 const DEFAULT_JOB_TIMEOUT_MS = 165_000; // Fits safely inside 180s serverless route maxDuration
-const DEFAULT_BATCH_CONCURRENCY = 2;
+const DEFAULT_BATCH_CONCURRENCY = 1; // Sequential batches prevent 503 high-demand spikes and checkpoint every batch immediately
 
 function mimeFromStoragePath(storagePath: string): AllowedUploadMimeType {
   const ext = storagePath.split('.').pop()?.toLowerCase() ?? '';
