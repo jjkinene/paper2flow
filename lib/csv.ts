@@ -1,5 +1,5 @@
 import type { Field, Response } from "@/types/schema";
-import { getResponseAnswer } from "@/lib/response-data";
+import { formatResponseAnswer, getResponseAnswer } from "@/lib/response-data";
 
 const UTF8_BOM = "\uFEFF";
 
@@ -44,6 +44,21 @@ function formatDateValue(value: unknown): string {
   }
 
   return date.toISOString().slice(0, 10);
+}
+
+/**
+ * Preserve the complete submission timestamp in RFC 3339 / ISO 8601 UTC format
+ * (YYYY-MM-DDTHH:MM:SSZ) so spreadsheets and analytics tools retain exact time-of-day.
+ */
+function formatSubmittedTimestamp(value: unknown): string {
+  if (!value) return "";
+
+  const date = value instanceof Date ? value : new Date(String(value));
+  if (Number.isNaN(date.getTime())) {
+    return String(value);
+  }
+
+  return date.toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
 function getFieldId(field: Field): string {
@@ -95,16 +110,26 @@ export function formatCsv(
 
     const values = orderedFields.map((field) => {
       const value = getResponseAnswer(payload, { id: getFieldId(field) });
+      const fType = getFieldType(field);
 
-      if (getFieldType(field) === "date") {
+      if (fType === "date") {
         return formatDateValue(value);
+      }
+      if (typeof value === "number" && Number.isFinite(value)) {
+        return value;
+      }
+      if (fType === "checkbox" || fType === "radio") {
+        return formatResponseAnswer(value, {
+          fieldType: fType as Field["fieldType"],
+          options: field.options ?? null,
+        });
       }
 
       return value;
     });
 
     return [
-      formatDateValue(getSubmittedAt(response)),
+      formatSubmittedTimestamp(getSubmittedAt(response)),
       ...values,
     ];
   });

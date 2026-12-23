@@ -244,3 +244,94 @@ export async function GET(
     );
   }
 }
+
+/**
+ * DELETE /api/forms/[formId]/source
+ *
+ * Owner-only privacy & retention control: permanently deletes the uploaded original
+ * PDF/image files from private Storage while preserving the digital form, fields,
+ * published share link, and collected responses.
+ */
+export async function DELETE(
+  _request: NextRequest,
+  { params }: { params: { formId: string } },
+) {
+  const supabase = createSupabaseServerClient();
+  const {
+    data: { user },
+    error: authError,
+  } = await supabase.auth.getUser();
+
+  if (authError || !user) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
+  const { formId } = params;
+  if (!isValidUuid(formId)) {
+    return NextResponse.json({ error: 'Form not found' }, { status: 404 });
+  }
+
+  const rate = sharedApiRateLimiter.check(
+    `sourcePurge:${user.id}`,
+    20,
+    10 * 60_000,
+  );
+  if (!rate.allowed) {
+    return NextResponse.json(
+      { error: 'Too many requests. Please try again shortly.' },
+      { status: 429, headers: { 'Retry-After': String(rate.retryAfterSeconds) } },
+    );
+  }
+
+  const { data: form, error: formError } = await supabase
+    .from('forms')
+    .select('id, owner_id, source_path')
+    .eq('id', formId)
+    .eq('owner_id', user.id)
+    .maybeSingle();
+
+  if (formError || !form) {
+    return NextResponse.json({ error: 'Form not found' }, { status: 404 });
+  }
+
+  const service = createSupabaseServiceClient();
+  const sources = await resolveOwnerSources(formId, user.id);
+  const pathsToRemove = Array.from(
+    new Set(
+      [
+        ...sources.map((s) => s.storagePath),
+        ...(form.source_path ? [String(form.source_path)] : []),
+      ].filter((p) => p.startsWith(`${user.id}/${formId}/`)),
+    ),
+  );
+
+  if (pathsToRemove.length > 0) {
+    const { error: storageErr } = await service.storage
+      .from('source-documents')
+      .remove(pathsToRemove);
+    if (storageErr) {
+      console.error('Could not purge source objects:', storageErr.message);
+      return NextResponse.json(
+        { error: 'Could not delete uploaded source files right now.' },
+        { status: 500 },
+      );
+    }
+  }
+
+  await service
+    .from('source_documents')
+    .delete()
+    .eq('form_id', formId)
+    .eq('owner_id', user.id);
+
+  await service
+    .from('forms')
+    .update({ source_path: null, updated_at: new Date().toISOString() })
+    .eq('id', formId)
+    .eq('owner_id', user.id);
+
+  return NextResponse.json({
+    purged: true,
+    removedFiles: pathsToRemove.length,
+  });
+}

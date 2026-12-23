@@ -140,8 +140,27 @@ function paragraph(value: string, style?: string): string {
   return `<w:p><w:pPr>${style ? `<w:pStyle w:val="${style}"/>` : ''}</w:pPr>${xmlText(value)}</w:p>`;
 }
 
-function tableRow(label: string, answer: string): string {
-  return `<w:tr><w:tc><w:tcPr><w:tcW w:w="2600" w:type="dxa"/><w:shd w:fill="EEF2FF"/></w:tcPr>${paragraph(label, 'Label')}</w:tc><w:tc><w:tcPr><w:tcW w:w="6760" w:type="dxa"/></w:tcPr>${paragraph(answer || '(No answer)')}</w:tc></w:tr>`;
+function cellMarginsXml(top = 110, bottom = 110, left = 150, right = 150): string {
+  return `<w:tcMar><w:top w:w="${top}" w:type="dxa"/><w:bottom w:w="${bottom}" w:type="dxa"/><w:left w:w="${left}" w:type="dxa"/><w:right w:w="${right}" w:type="dxa"/></w:tcMar>`;
+}
+
+function tableHeaderRow(col1: string, col2: string): string {
+  return (
+    `<w:tr><w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>` +
+    `<w:tc><w:tcPr><w:tcW w:w="3000" w:type="dxa"/><w:shd w:fill="312E81"/>${cellMarginsXml(120, 120, 150, 150)}</w:tcPr>${paragraph(col1, 'TableHeader')}</w:tc>` +
+    `<w:tc><w:tcPr><w:tcW w:w="6360" w:type="dxa"/><w:shd w:fill="312E81"/>${cellMarginsXml(120, 120, 150, 150)}</w:tcPr>${paragraph(col2, 'TableHeader')}</w:tc>` +
+    `</w:tr>`
+  );
+}
+
+function tableRow(label: string, answer: string, rowIndex = 0): string {
+  const answerFill = rowIndex % 2 === 1 ? '<w:shd w:fill="F8FAFC"/>' : '';
+  return (
+    `<w:tr><w:trPr><w:cantSplit/></w:trPr>` +
+    `<w:tc><w:tcPr><w:tcW w:w="3000" w:type="dxa"/><w:shd w:fill="EEF2FF"/>${cellMarginsXml()}</w:tcPr>${paragraph(label, 'Label')}</w:tc>` +
+    `<w:tc><w:tcPr><w:tcW w:w="6360" w:type="dxa"/>${answerFill}${cellMarginsXml()}</w:tcPr>${paragraph(answer || '(No answer)')}</w:tc>` +
+    `</w:tr>`
+  );
 }
 
 function crc32(data: Buffer): number {
@@ -183,20 +202,43 @@ function zipFiles(files: Array<{ name: string; data: string }>): Buffer {
   return Buffer.concat([...local, centralDirectory, end]);
 }
 
-/** Generate a standards-based DOCX using a minimal Office Open XML package. */
+/** Generate a publication-ready standards-based DOCX using Office Open XML. */
 export function formatResponsesDocx(title: string, fields: Field[], responses: Response[]): Buffer {
   const orderedFields = [...fields].sort((a, b) => a.position - b.position);
-  let body = paragraph('Paper2Flow', 'Brand');
+  const exportedAt = submittedDate(new Date().toISOString());
+  const tableBorders =
+    '<w:tblBorders>' +
+    '<w:top w:val="single" w:sz="6" w:color="CBD5E1"/>' +
+    '<w:left w:val="single" w:sz="6" w:color="CBD5E1"/>' +
+    '<w:bottom w:val="single" w:sz="6" w:color="CBD5E1"/>' +
+    '<w:right w:val="single" w:sz="6" w:color="CBD5E1"/>' +
+    '<w:insideH w:val="single" w:sz="4" w:color="E2E8F0"/>' +
+    '<w:insideV w:val="single" w:sz="4" w:color="E2E8F0"/>' +
+    '</w:tblBorders>';
+
+  let body = paragraph('Paper2Flow · Story Crown Technologies Ltd', 'Brand');
   body += paragraph(title, 'Title');
-  body += paragraph('Responses · Story Crown Technologies Ltd', 'Subtitle');
+  body += paragraph(
+    `${responses.length} ${responses.length === 1 ? 'submission' : 'submissions'} · ${orderedFields.length} ${orderedFields.length === 1 ? 'field' : 'fields'} · Exported ${exportedAt}`,
+    'Subtitle',
+  );
+  body += '<w:p><w:pPr><w:pBdr><w:bottom w:val="single" w:sz="12" w:space="6" w:color="312E81"/></w:pBdr><w:spacing w:after="200"/></w:pPr></w:p>';
+
   responses.forEach((response, index) => {
     if (index > 0) body += '<w:p><w:r><w:br w:type="page"/></w:r></w:p>';
-    body += paragraph(`Response ${index + 1}`, 'Heading1');
+    body += paragraph(`Response ${index + 1} of ${responses.length}`, 'Heading1');
     body += paragraph(`Submitted ${submittedDate(response.submittedAt)}`, 'Subtitle');
-    body += `<w:tbl><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4" w:color="CBD5E1"/><w:left w:val="single" w:sz="4" w:color="CBD5E1"/><w:bottom w:val="single" w:sz="4" w:color="CBD5E1"/><w:right w:val="single" w:sz="4" w:color="CBD5E1"/><w:insideH w:val="single" w:sz="4" w:color="CBD5E1"/><w:insideV w:val="single" w:sz="4" w:color="CBD5E1"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="2600"/><w:gridCol w:w="6760"/></w:tblGrid>`;
+    body +=
+      `<w:tbl><w:tblPr><w:tblW w:w="9360" w:type="dxa"/>${tableBorders}<w:tblLayout w:type="fixed"/></w:tblPr>` +
+      `<w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="6360"/></w:tblGrid>`;
+    body += tableHeaderRow('Form Field', 'Submitted Answer');
     body += orderedFields
-      .map((field) =>
-        tableRow(field.label, formatResponseAnswer(getResponseAnswer(response.payload, field), field)),
+      .map((field, rowIdx) =>
+        tableRow(
+          field.label,
+          formatResponseAnswer(getResponseAnswer(response.payload, field), field),
+          rowIdx,
+        ),
       )
       .join('');
     body += '</w:tbl>';
@@ -204,7 +246,17 @@ export function formatResponsesDocx(title: string, fields: Field[], responses: R
   body += '<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1080" w:right="1080" w:bottom="1080" w:left="1080"/></w:sectPr>';
 
   const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>${body.replace('<w:sectPr>', '<w:sectPr><w:footerReference w:type="default" r:id="rId2"/>')}</w:body></w:document>`;
-  const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:rFonts w:ascii="Aptos" w:hAnsi="Aptos"/><w:sz w:val="22"/><w:color w:val="1F2937"/></w:rPr><w:pPr><w:spacing w:after="100"/></w:pPr></w:style><w:style w:type="paragraph" w:styleId="Brand"><w:name w:val="Brand"/><w:rPr><w:b/><w:color w:val="312E81"/><w:sz w:val="30"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:rPr><w:b/><w:color w:val="111827"/><w:sz w:val="34"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Subtitle"><w:name w:val="Subtitle"/><w:rPr><w:color w:val="64748B"/><w:sz w:val="18"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:rPr><w:b/><w:color w:val="312E81"/><w:sz w:val="26"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Label"><w:name w:val="Label"/><w:rPr><w:b/><w:color w:val="312E81"/></w:rPr></w:style></w:styles>`;
+  const stylesXml =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    `<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">` +
+    `<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:rFonts w:ascii="Aptos" w:hAnsi="Aptos" w:cs="Arial" w:eastAsia="Arial"/><w:sz w:val="21"/><w:color w:val="1F2937"/></w:rPr><w:pPr><w:spacing w:after="60" w:line="260" w:lineRule="auto"/></w:pPr></w:style>` +
+    `<w:style w:type="paragraph" w:styleId="Brand"><w:name w:val="Brand"/><w:rPr><w:b/><w:color w:val="4338CA"/><w:sz w:val="20"/></w:rPr><w:pPr><w:spacing w:after="40"/></w:pPr></w:style>` +
+    `<w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:rPr><w:b/><w:color w:val="0F172A"/><w:sz w:val="36"/></w:rPr><w:pPr><w:spacing w:after="80"/></w:pPr></w:style>` +
+    `<w:style w:type="paragraph" w:styleId="Subtitle"><w:name w:val="Subtitle"/><w:rPr><w:color w:val="475569"/><w:sz w:val="18"/></w:rPr><w:pPr><w:spacing w:after="140"/></w:pPr></w:style>` +
+    `<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:rPr><w:b/><w:color w:val="312E81"/><w:sz w:val="26"/></w:rPr><w:pPr><w:spacing w:before="120" w:after="60"/><w:keepNext/></w:pPr></w:style>` +
+    `<w:style w:type="paragraph" w:styleId="TableHeader"><w:name w:val="TableHeader"/><w:rPr><w:b/><w:color w:val="FFFFFF"/><w:sz w:val="20"/></w:rPr><w:pPr><w:spacing w:after="0"/></w:pPr></w:style>` +
+    `<w:style w:type="paragraph" w:styleId="Label"><w:name w:val="Label"/><w:rPr><w:b/><w:color w:val="1E1B4B"/><w:sz w:val="20"/></w:rPr><w:pPr><w:spacing w:after="0"/></w:pPr></w:style>` +
+    `</w:styles>`;
   const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`;
   const rels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`;
   const documentRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer.xml"/></Relationships>`;

@@ -126,7 +126,7 @@ export default function ResponseTable({
                 </td>
                 {fields.map((field) => (
                   <td key={field.id} className="px-4 py-3 text-gray-800">
-                    {formatResponseAnswer(getResponseAnswer(response.payload, field))}
+                    {formatResponseAnswer(getResponseAnswer(response.payload, field), field)}
                   </td>
                 ))}
               </tr>

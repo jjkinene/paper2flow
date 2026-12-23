@@ -26,6 +26,9 @@ export function PublicForm({ form }: PublicFormProps) {
   const [values, setValues] = useState<Record<string, unknown>>(() => initValues(sortedFields));
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [submitState, setSubmitState] = useState<SubmitState>('idle');
+  const [submitErrorMessage, setSubmitErrorMessage] = useState<string>(
+    'Something went wrong. Please check your connection and try again.',
+  );
 
   const handleChange = (fieldId: string, value: unknown) => {
     setValues((prev) => ({ ...prev, [fieldId]: value }));
@@ -57,6 +60,12 @@ export function PublicForm({ form }: PublicFormProps) {
         }
       }
       setErrors(flatErrors);
+      const firstErrorFieldId = Object.keys(flatErrors)[0];
+      if (firstErrorFieldId && typeof document !== 'undefined') {
+        const el = document.querySelector(`[name="${firstErrorFieldId}"]`) as HTMLElement | null;
+        el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        el?.focus?.();
+      }
       return;
     }
 
@@ -87,12 +96,22 @@ export function PublicForm({ form }: PublicFormProps) {
         }
         setErrors(serverErrors);
         setSubmitState('idle');
+      } else if (response.status === 429) {
+        setSubmitErrorMessage('Too many submissions right now. Please wait a few minutes and try again.');
+        setSubmitState('networkError');
+      } else if (response.status === 404) {
+        setSubmitErrorMessage('This form is no longer accepting responses.');
+        setSubmitState('networkError');
+      } else if (response.status === 413) {
+        setSubmitErrorMessage('Your submission is too large. Please shorten long text answers and try again.');
+        setSubmitState('networkError');
       } else {
-        // Treat unexpected non-success status as a network/server error
+        setSubmitErrorMessage('We could not save your response right now. Please try again in a moment.');
         setSubmitState('networkError');
       }
     } catch {
       // fetch threw — network failure
+      setSubmitErrorMessage('Network connection interrupted. Your answers are still here — please try again.');
       setSubmitState('networkError');
     }
   };
@@ -154,7 +173,7 @@ export function PublicForm({ form }: PublicFormProps) {
           </svg>
           <div className="flex-1">
             <p className="text-sm font-medium text-red-800">
-              Something went wrong. Please check your connection and try again.
+              {submitErrorMessage}
             </p>
           </div>
           <button

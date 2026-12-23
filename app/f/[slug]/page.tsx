@@ -11,9 +11,10 @@ interface PageProps {
 async function getPublishedForm(slug: string): Promise<FormSchema | null> {
   const supabase = createSupabaseServerClient();
 
+  // Do NOT select or serialize `owner_id` or `source_path` into public client props.
   const { data: form, error: formError } = await supabase
     .from('forms')
-    .select('id, owner_id, title, description, slug, status')
+    .select('id, title, description, slug, status')
     .eq('slug', slug)
     .single();
 
@@ -45,7 +46,7 @@ async function getPublishedForm(slug: string): Promise<FormSchema | null> {
 
   return {
     id: form.id,
-    ownerId: form.owner_id,
+    ownerId: '',
     title: form.title,
     description: form.description ?? '',
     slug: form.slug,

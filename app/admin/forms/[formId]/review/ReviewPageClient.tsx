@@ -9,6 +9,7 @@ import type { BoundingBox } from '@/lib/paper2flow/schema/v1';
 import type { Field } from '@/types/schema';
 import PublishButton from '@/components/admin/PublishButton';
 import ShareUrlDisplay from '@/components/admin/ShareUrlDisplay';
+import { PurgeSourceButton } from '@/components/admin/FormPrivacyControls';
 
 export interface FieldSourceInfo {
   pageNumber: number;
@@ -55,6 +56,7 @@ export default function ReviewPageClient({
   const [fields, setFields] = useState<Field[]>(initialFields);
   const [slug, setSlug] = useState<string | null>(initialSlug);
 
+  const [sourceAvailable, setSourceAvailable] = useState(hasSourceDocument);
   const [showDocumentPane, setShowDocumentPane] = useState(hasSourceDocument);
   const [activePage, setActivePage] = useState(1);
   const [selectedFieldId, setSelectedFieldId] = useState<string | null>(initialFields[0]?.id ?? null);
@@ -220,7 +222,7 @@ export default function ReviewPageClient({
               Approve High-Confidence ({highConfidenceUnconfirmedCount})
             </button>
           )}
-          {hasSourceDocument && (
+          {sourceAvailable && (
             <button
               type="button"
               onClick={() => setShowDocumentPane((v) => !v)}
@@ -235,12 +237,12 @@ export default function ReviewPageClient({
       {/* Main Side-by-Side Split Layout */}
       <div
         className={
-          showDocumentPane && hasSourceDocument
+          showDocumentPane && sourceAvailable
             ? 'grid grid-cols-1 items-start gap-6 lg:grid-cols-12'
             : 'space-y-8'
         }
       >
-        {showDocumentPane && hasSourceDocument && (
+        {showDocumentPane && sourceAvailable && (
           <div className="lg:sticky lg:top-4 lg:col-span-5">
             <DocumentReviewViewer
               formId={formId}
@@ -260,7 +262,7 @@ export default function ReviewPageClient({
 
         <div
           className={
-            showDocumentPane && hasSourceDocument ? 'space-y-6 lg:col-span-7' : 'space-y-8'
+            showDocumentPane && sourceAvailable ? 'space-y-6 lg:col-span-7' : 'space-y-8'
           }
         >
           {/* Title & Description */}
@@ -439,6 +441,16 @@ export default function ReviewPageClient({
             </div>
             <PublishButton formId={formId} fields={fields} onPublished={setSlug} />
           </div>
+
+          {sourceAvailable && (
+            <PurgeSourceButton
+              formId={formId}
+              onPurged={() => {
+                setSourceAvailable(false);
+                setShowDocumentPane(false);
+              }}
+            />
+          )}
         </div>
       </div>
     </div>

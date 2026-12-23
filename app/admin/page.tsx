@@ -7,6 +7,8 @@ import {
   resolveDefaultQuotaPolicy,
   type SupabaseTelemetryClient,
 } from "@/lib/storycrown/ai/usage-meter";
+import { evaluateQuotaNotifications } from "@/lib/storycrown/plans";
+import { DeleteFormButton } from "@/components/admin/FormPrivacyControls";
 
 export default async function AdminPage() {
   const supabase = createSupabaseServerClient();
@@ -70,28 +72,80 @@ export default async function AdminPage() {
     })
   );
 
-  const dailyPct = Math.min(
-    100,
-    Math.round((aiUsage.dailyOperations / Math.max(1, quotaPolicy.dailyMaxOperations)) * 100),
-  );
+  const quotaEval = evaluateQuotaNotifications(aiUsage, quotaPolicy);
+  const dailyPct = quotaEval.dailyOpsPercent;
+  const hasPublishedForm = formsWithCounts.some((f) => f.status === "published");
 
   return (
-    <main className="mx-auto max-w-6xl p-6 text-gray-900">
+    <main className="mx-auto max-w-6xl px-2 py-2 text-gray-900 sm:p-4">
       <div className="mb-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1 className="text-3xl font-bold text-gray-950">Your Forms</h1>
+          <h1 className="text-2xl font-bold text-gray-950 sm:text-3xl">Your Forms</h1>
           <p className="mt-1 text-sm text-gray-800">
-            Manage your digitized forms and collected responses.
+            Manage your digitized forms, collected responses, and privacy controls.
           </p>
         </div>
 
-        <Link
-          href="/admin/upload"
-          className="inline-flex rounded-md bg-black px-5 py-3 text-sm font-medium text-white hover:opacity-90"
-        >
-          Upload New Form
-        </Link>
+        <div className="flex flex-wrap items-center gap-2">
+          <Link
+            href="/admin/usage"
+            className="inline-flex rounded-md border border-gray-300 bg-white px-4 py-2.5 text-sm font-medium text-gray-900 hover:bg-gray-50"
+          >
+            Usage &amp; Cost Report
+          </Link>
+          <Link
+            href="/admin/upload"
+            className="inline-flex rounded-md bg-black px-5 py-2.5 text-sm font-medium text-white hover:opacity-90"
+          >
+            Upload New Form
+          </Link>
+        </div>
       </div>
+
+      {/* Proactive Quota Limit Notification Banner */}
+      {quotaEval.notifications.length > 0 && (
+        <div
+          role="status"
+          className={`mb-6 rounded-xl border px-4 py-3 text-sm ${
+            quotaEval.overallSeverity === "exceeded"
+              ? "border-red-300 bg-red-50 text-red-900"
+              : "border-amber-300 bg-amber-50 text-amber-900"
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-semibold">
+              {quotaEval.notifications[0].message}
+            </p>
+            <Link href="/admin/usage" className="text-xs font-semibold underline">
+              View usage report →
+            </Link>
+          </div>
+        </div>
+      )}
+
+      {/* International First-Time Onboarding Checklist */}
+      {!hasPublishedForm && (
+        <section
+          aria-label="Getting started guide"
+          className="mb-6 rounded-xl border border-indigo-200 bg-indigo-50/70 p-4 text-sm text-indigo-950"
+        >
+          <p className="font-semibold">Quick Launch Checklist</p>
+          <ol className="mt-2 grid grid-cols-1 gap-2 text-xs sm:grid-cols-4">
+            <li className="rounded-lg bg-white p-2.5 shadow-sm">
+              <span className="font-semibold">1. Upload</span> — PDF, scan, or mobile photo (up to 30 pages).
+            </li>
+            <li className="rounded-lg bg-white p-2.5 shadow-sm">
+              <span className="font-semibold">2. Review</span> — Verify fields side-by-side with your document.
+            </li>
+            <li className="rounded-lg bg-white p-2.5 shadow-sm">
+              <span className="font-semibold">3. Publish</span> — Share a clean public link anywhere worldwide.
+            </li>
+            <li className="rounded-lg bg-white p-2.5 shadow-sm">
+              <span className="font-semibold">4. Export</span> — Download responses as CSV, PDF, or Word.
+            </li>
+          </ol>
+        </section>
+      )}
 
       {/* AI Usage & Cost Monitoring Overview */}
       <section
@@ -197,6 +251,11 @@ export default async function AdminPage() {
                       >
                         Responses
                       </Link>
+
+                      <DeleteFormButton
+                        formId={form.id}
+                        formTitle={form.title || "Untitled Form"}
+                      />
                     </div>
                   </td>
                 </tr>

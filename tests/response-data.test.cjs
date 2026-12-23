@@ -90,5 +90,5 @@ test('stored JSONB payload, dashboard projection, and CSV use the same UUID keys
   }]);
   const lines = csv.replace(/^\uFEFF/, '').split('\r\n');
   assert.equal(lines[0], '"Submitted At","Full name","Email","Topics","Age"');
-  assert.equal(lines[1], '"2026-11-18","Avery Sample","avery@example.test","safety","27"');
+  assert.equal(lines[1], '"2026-11-18T09:00:00Z","Avery Sample","avery@example.test","Safety","27"');
 });
