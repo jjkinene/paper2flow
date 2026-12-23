@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createSupabaseServerClient } from '@/lib/supabase/server';
 import { executeFormDocumentJob } from '@/lib/paper2flow/jobs/supabase-runner';
+import { API_RATE_LIMITS, isValidUuid, sharedApiRateLimiter } from '@/lib/security/rate-limit';
 
 // The route needs enough time to finish extraction and store a failure status.
 // Deploying platforms must also permit this function duration.
@@ -18,6 +19,22 @@ export async function POST(
   } = await supabase.auth.getUser();
   if (authError || !user) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
+  if (!isValidUuid(params.formId)) {
+    return NextResponse.json({ error: 'Form not found' }, { status: 404 });
+  }
+
+  const rate = sharedApiRateLimiter.check(
+    `extract:${user.id}`,
+    API_RATE_LIMITS.extract.limit,
+    API_RATE_LIMITS.extract.windowMs,
+  );
+  if (!rate.allowed) {
+    return NextResponse.json(
+      { error: 'Too many extraction requests. Please wait a moment and try again.' },
+      { status: 429, headers: { 'Retry-After': String(rate.retryAfterSeconds) } },
+    );
   }
 
   // Atomically claim a newly uploaded (or safely requeued) draft form.

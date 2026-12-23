@@ -38,6 +38,10 @@ import {
   canonicalV1ToDraftSchema,
   type Paper2FlowDocumentV1,
 } from '../schema/v1';
+import {
+  buildCanonicalReviewSnapshot,
+  validateAndRefineCanonicalDocument,
+} from '../extraction/field-intelligence';
 import { ExtractionError, type DraftSchema } from '@/lib/extraction/schema';
 import { StoryCrownAiError, type AiOperationRecord } from '@/lib/storycrown/ai/types';
 import type { StoryCrownAiGateway } from '@/lib/storycrown/ai/gateway';
@@ -481,14 +485,17 @@ export class DocumentJobRunner {
         });
       }
 
-      // 5. VALIDATING_RESULT stage: Project canonical schema v1 & persist idempotently
+      // 5. VALIDATING_RESULT stage: Run deterministic field intelligence, validation,
+      //    table preservation, and persist canonical projection idempotently
       await this.deps.jobStore.transitionJob(claimed.id, 'validating_result', {
         progress: 92,
       });
+      finalDocument = validateAndRefineCanonicalDocument(finalDocument);
+      const canonicalReview = buildCanonicalReviewSnapshot(finalDocument);
       const draftSchema = canonicalV1ToDraftSchema(finalDocument);
       await this.deps.formBridge.saveExtractedDraft(claimed.formId, draftSchema);
 
-      // 6. AWAITING_REVIEW stage: Ready for human-in-the-loop review
+      // 6. AWAITING_REVIEW stage: Ready for human-in-the-loop side-by-side review
       const finishedJob = await this.deps.jobStore.transitionJob(claimed.id, 'awaiting_review', {
         progress: 100,
         resultMetadata: {
@@ -504,6 +511,7 @@ export class DocumentJobRunner {
           tableCount: finalDocument.tables.length,
           confidence: finalDocument.confidence,
           estimatedCostUsd: Number(totalEstimatedCostUsd.toFixed(6)),
+          canonicalReview,
         },
       });
 

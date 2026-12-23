@@ -90,7 +90,7 @@ export function formatResponsesPdf(title: string, fields: Field[], responses: Re
     addMeasuredText(`Submitted ${submittedDate(response.submittedAt)}`, `12px ${PDF_FONT_FAMILY}`, '#475569', MARGIN, 500, 20);
     y += 5;
     for (const field of orderedFields) {
-      const answer = formatResponseAnswer(getResponseAnswer(response.payload, field));
+      const answer = formatResponseAnswer(getResponseAnswer(response.payload, field), field);
       addMeasuredText(field.label, `bold 11px ${PDF_FONT_FAMILY}`, '#334155', MARGIN, 500, 15);
       addMeasuredText(answer || '(No answer)', `12px ${PDF_FONT_FAMILY}`, '#111827', MARGIN, 500, 17);
       y += 8;
@@ -194,7 +194,11 @@ export function formatResponsesDocx(title: string, fields: Field[], responses: R
     body += paragraph(`Response ${index + 1}`, 'Heading1');
     body += paragraph(`Submitted ${submittedDate(response.submittedAt)}`, 'Subtitle');
     body += `<w:tbl><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4" w:color="CBD5E1"/><w:left w:val="single" w:sz="4" w:color="CBD5E1"/><w:bottom w:val="single" w:sz="4" w:color="CBD5E1"/><w:right w:val="single" w:sz="4" w:color="CBD5E1"/><w:insideH w:val="single" w:sz="4" w:color="CBD5E1"/><w:insideV w:val="single" w:sz="4" w:color="CBD5E1"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="2600"/><w:gridCol w:w="6760"/></w:tblGrid>`;
-    body += orderedFields.map((field) => tableRow(field.label, formatResponseAnswer(getResponseAnswer(response.payload, field)))).join('');
+    body += orderedFields
+      .map((field) =>
+        tableRow(field.label, formatResponseAnswer(getResponseAnswer(response.payload, field), field)),
+      )
+      .join('');
     body += '</w:tbl>';
   });
   body += '<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1080" w:right="1080" w:bottom="1080" w:left="1080"/></w:sectPr>';

@@ -22,6 +22,27 @@ interface StatusResponse {
   maxAttempts?: number;
   canRetry?: boolean;
   errorCategory?: string | null;
+  completedBatchCount?: number;
+  totalBatchCount?: number;
+  totalPages?: number;
+}
+
+function guidanceForCategory(category: string | null): string | null {
+  switch (category) {
+    case 'PROVIDER_UNAVAILABLE':
+    case 'RATE_LIMITED':
+      return 'The AI service experienced temporary high demand. Click Retry Processing — any completed pages are preserved automatically.';
+    case 'TIMEOUT':
+      return 'Processing exceeded the time window for a batch. Click Retry Processing to resume from the last saved checkpoint.';
+    case 'QUOTA_EXCEEDED':
+    case 'ABNORMAL_USAGE':
+      return 'Your account reached its current AI usage limit. Please check your dashboard usage summary or try again later.';
+    case 'INVALID_DOCUMENT':
+    case 'MALICIOUS_DOCUMENT':
+      return 'This file could not be accepted safely. Please upload a clean PDF, JPG, PNG, or WebP document.';
+    default:
+      return null;
+  }
 }
 
 export default function ExtractionStatus({ formId }: ExtractionStatusProps) {
@@ -32,6 +53,9 @@ export default function ExtractionStatus({ formId }: ExtractionStatusProps) {
   const [maxAttempts, setMaxAttempts] = useState<number>(3);
   const [canRetry, setCanRetry] = useState<boolean>(false);
   const [errorCategory, setErrorCategory] = useState<string | null>(null);
+  const [completedBatches, setCompletedBatches] = useState<number>(0);
+  const [totalBatches, setTotalBatches] = useState<number>(0);
+  const [totalPages, setTotalPages] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
   const [retrying, setRetrying] = useState<boolean>(false);
   const [runKey, setRunKey] = useState<number>(0);
@@ -65,6 +89,9 @@ export default function ExtractionStatus({ formId }: ExtractionStatusProps) {
         if (typeof data.maxAttempts === 'number') setMaxAttempts(data.maxAttempts);
         if (typeof data.canRetry === 'boolean') setCanRetry(data.canRetry);
         if (data.errorCategory !== undefined) setErrorCategory(data.errorCategory ?? null);
+        if (typeof data.completedBatchCount === 'number') setCompletedBatches(data.completedBatchCount);
+        if (typeof data.totalBatchCount === 'number') setTotalBatches(data.totalBatchCount);
+        if (typeof data.totalPages === 'number') setTotalPages(data.totalPages);
 
         if (data.status === 'failed') {
           setError(data.error || 'Extraction failed. Try retrying or uploading a clearer document.');
@@ -158,6 +185,16 @@ export default function ExtractionStatus({ formId }: ExtractionStatusProps) {
         <p className="mb-3 max-w-md text-sm text-red-700">
           {error || "We couldn't extract the form structure. Try a clear PDF, JPG, PNG, or WebP."}
         </p>
+        {guidanceForCategory(errorCategory) && (
+          <p className="mb-3 max-w-md text-xs text-red-800">
+            {guidanceForCategory(errorCategory)}
+          </p>
+        )}
+        {completedBatches > 0 && totalBatches > 1 && (
+          <p className="mb-3 rounded-md bg-white/80 px-3 py-1.5 text-xs font-medium text-indigo-900">
+            {completedBatches} of {totalBatches} page batches already saved — retrying resumes without repeating completed pages.
+          </p>
+        )}
         {errorCategory && (
           <p className="mb-5 text-xs font-medium text-red-800">
             Category: {errorCategory} · Attempt {attemptCount} of {maxAttempts}
@@ -250,7 +287,9 @@ export default function ExtractionStatus({ formId }: ExtractionStatusProps) {
 
       <h2 className="mb-2 text-lg font-semibold text-indigo-900">{stageLabel}</h2>
       <p className="mb-5 text-sm text-indigo-700">
-        We&apos;re validating, normalizing, and extracting fields from your document. This usually takes 20–60 seconds.
+        {totalBatches > 1
+          ? `Processing ${totalPages || 'multi-page'} pages in safe batches (${completedBatches} of ${totalBatches} completed).`
+          : "We're validating, normalizing, and extracting fields from your document. This usually takes 15–45 seconds."}
       </p>
 
       {/* Durable job progress bar */}

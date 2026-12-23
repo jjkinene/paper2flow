@@ -11,6 +11,7 @@ import {
   validateUploadBatchMetadata,
 } from '@/lib/paper2flow/ingestion/validation';
 import { createSupabaseDocumentJobStore } from '@/lib/paper2flow/jobs/supabase-runner';
+import { API_RATE_LIMITS, sharedApiRateLimiter } from '@/lib/security/rate-limit';
 
 export const runtime = 'nodejs';
 
@@ -45,6 +46,18 @@ export async function POST(request: NextRequest) {
 
   if (authError || !user) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
+  const rate = sharedApiRateLimiter.check(
+    `uploadUrl:${user.id}`,
+    API_RATE_LIMITS.uploadUrl.limit,
+    API_RATE_LIMITS.uploadUrl.windowMs,
+  );
+  if (!rate.allowed) {
+    return NextResponse.json(
+      { error: 'Too many upload requests. Please wait a moment and try again.' },
+      { status: 429, headers: { 'Retry-After': String(rate.retryAfterSeconds) } },
+    );
   }
 
   let body: unknown;

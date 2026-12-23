@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createSupabaseServerClient } from '@/lib/supabase/server';
 import { requeueFormDocumentJob } from '@/lib/paper2flow/jobs/supabase-runner';
+import { API_RATE_LIMITS, isValidUuid, sharedApiRateLimiter } from '@/lib/security/rate-limit';
 
 export const runtime = 'nodejs';
 
@@ -21,6 +22,22 @@ export async function POST(
 
   if (authError || !user) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
+  if (!isValidUuid(params.formId)) {
+    return NextResponse.json({ error: 'Form not found' }, { status: 404 });
+  }
+
+  const rate = sharedApiRateLimiter.check(
+    `retry:${user.id}`,
+    API_RATE_LIMITS.retry.limit,
+    API_RATE_LIMITS.retry.windowMs,
+  );
+  if (!rate.allowed) {
+    return NextResponse.json(
+      { error: 'Too many retry requests. Please wait a moment and try again.' },
+      { status: 429, headers: { 'Retry-After': String(rate.retryAfterSeconds) } },
+    );
   }
 
   const { data: form, error: formError } = await supabase

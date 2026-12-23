@@ -50,8 +50,34 @@ export function getResponseAnswer(
   return payload[field.id];
 }
 
-export function formatResponseAnswer(value: unknown): string {
+export function formatResponseAnswer(
+  value: unknown,
+  field?: Pick<Field, 'fieldType' | 'options'>,
+): string {
   if (value === null || value === undefined) return '';
-  if (Array.isArray(value)) return value.map(String).join(', ');
-  return String(value);
+
+  const optionLabelMap =
+    field?.options && field.options.length > 0
+      ? new Map(field.options.map((opt) => [opt.value, opt.label || opt.value]))
+      : null;
+
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => {
+        const key = String(item);
+        return optionLabelMap?.get(key) ?? key;
+      })
+      .join(', ');
+  }
+
+  if (typeof value === 'boolean') {
+    return value ? 'Yes' : 'No';
+  }
+
+  const rawText = String(value);
+  if (optionLabelMap && (field?.fieldType === 'radio' || field?.fieldType === 'checkbox')) {
+    return optionLabelMap.get(rawText) ?? rawText;
+  }
+
+  return rawText;
 }

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { createSupabaseServerClient } from '@/lib/supabase/server';
 import { createSupabaseDocumentJobStore } from '@/lib/paper2flow/jobs/supabase-runner';
 import { JOB_STATE_LABELS, isActiveJobState, isRetryableJobErrorCategory } from '@/lib/paper2flow/jobs/types';
+import { isValidUuid } from '@/lib/security/rate-limit';
 
 type DbStatus = 'draft' | 'processing' | 'review' | 'failed' | 'published' | 'unpublished';
 type ApiStatus = 'pending' | 'processing' | 'ready' | 'failed';
@@ -37,6 +38,10 @@ export async function GET(
 
   if (userError || !user) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
+  if (!isValidUuid(formId)) {
+    return NextResponse.json({ error: 'Form not found' }, { status: 404 });
   }
 
   const { data: form, error: formError } = await supabase
@@ -105,6 +110,21 @@ export async function GET(
   }
 
   const apiStatus = mapStatus(form.status as DbStatus);
+  const completedBatchCount =
+    typeof latestJob?.resultMetadata?.completedBatchCount === 'number'
+      ? latestJob.resultMetadata.completedBatchCount
+      : undefined;
+  const totalBatchCount =
+    typeof latestJob?.resultMetadata?.totalBatchCount === 'number'
+      ? latestJob.resultMetadata.totalBatchCount
+      : typeof latestJob?.normalizationSummary?.batchCount === 'number'
+        ? latestJob.normalizationSummary.batchCount
+        : undefined;
+  const totalPages =
+    typeof latestJob?.normalizationSummary?.totalPages === 'number'
+      ? latestJob.normalizationSummary.totalPages
+      : undefined;
+
   const jobMeta = latestJob
     ? {
         jobId: latestJob.id,
@@ -117,6 +137,9 @@ export async function GET(
           (latestJob.canRetry || isRetryableJobErrorCategory(latestJob.errorCategory)) &&
           latestJob.attemptCount < latestJob.maxAttempts,
         errorCategory: latestJob.errorCategory,
+        completedBatchCount,
+        totalBatchCount,
+        totalPages,
       }
     : {
         jobId: null,

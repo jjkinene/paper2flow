@@ -44,13 +44,30 @@ function generateId(): string {
 // SortableFieldRow — wraps a single field row with dnd-kit's useSortable
 // ---------------------------------------------------------------------------
 
+interface FieldSourceBadgeInfo {
+  pageNumber: number;
+  sectionHeading: string | null;
+  validationState?: 'valid' | 'warning' | 'invalid' | 'pending';
+  validationMessages: string[];
+}
+
 interface SortableFieldRowProps {
   field: Field;
+  isSelected: boolean;
+  sourceInfo?: FieldSourceBadgeInfo;
+  onSelect?: (id: string) => void;
   onFieldChange: (id: string, updates: Partial<Field>) => void;
   onDelete: (id: string) => void;
 }
 
-function SortableFieldRow({ field, onFieldChange, onDelete }: SortableFieldRowProps) {
+function SortableFieldRow({
+  field,
+  isSelected,
+  sourceInfo,
+  onSelect,
+  onFieldChange,
+  onDelete,
+}: SortableFieldRowProps) {
   const {
     attributes,
     listeners,
@@ -68,9 +85,16 @@ function SortableFieldRow({ field, onFieldChange, onDelete }: SortableFieldRowPr
 
   return (
     <li
+      id={`field-row-${field.id}`}
       ref={setNodeRef}
       style={style}
-      className="rounded-lg border border-gray-200 bg-white shadow-sm"
+      onClick={() => onSelect?.(field.id)}
+      onFocusCapture={() => onSelect?.(field.id)}
+      className={`rounded-lg border bg-white shadow-sm transition-all ${
+        isSelected
+          ? 'border-indigo-500 ring-2 ring-indigo-500/30'
+          : 'border-gray-200 hover:border-gray-300'
+      }`}
     >
       <div className="flex items-start gap-3 p-4">
         {/* Drag handle */}
@@ -100,16 +124,33 @@ function SortableFieldRow({ field, onFieldChange, onDelete }: SortableFieldRowPr
 
         {/* Editor + badge */}
         <div className="flex-1 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-gray-700">
-              Field {field.position + 1}
-            </span>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium text-gray-700">
+                Field {field.position + 1}
+              </span>
+              {sourceInfo && (
+                <span className="rounded bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-800">
+                  Page {sourceInfo.pageNumber}
+                </span>
+              )}
+              {sourceInfo?.sectionHeading && (
+                <span className="max-w-[200px] truncate rounded bg-gray-100 px-2 py-0.5 text-[11px] text-gray-700">
+                  {sourceInfo.sectionHeading}
+                </span>
+              )}
+            </div>
             <ConfidenceBadge
               fieldId={field.id}
               confidence={field.confidence}
               confirmed={field.confirmed}
             />
           </div>
+          {sourceInfo && sourceInfo.validationMessages.length > 0 && !field.confirmed && (
+            <p className="rounded border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900">
+              {sourceInfo.validationMessages[0]}
+            </p>
+          )}
           <FieldEditor
             field={field}
             onChange={(updates) => onFieldChange(field.id, updates)}
@@ -151,9 +192,20 @@ function SortableFieldRow({ field, onFieldChange, onDelete }: SortableFieldRowPr
 interface FormBuilderProps {
   fields: Field[];
   onChange: (fields: Field[]) => void;
+  visibleFieldIds?: Set<string>;
+  selectedFieldId?: string | null;
+  onSelectField?: (id: string) => void;
+  fieldSourceMap?: Record<string, FieldSourceBadgeInfo>;
 }
 
-export default function FormBuilder({ fields, onChange }: FormBuilderProps) {
+export default function FormBuilder({
+  fields,
+  onChange,
+  visibleFieldIds,
+  selectedFieldId = null,
+  onSelectField,
+  fieldSourceMap = {},
+}: FormBuilderProps) {
   // Single-step undo: store the previous fields state before any mutation.
   const [previousFields, setPreviousFields] = useState<Field[] | null>(null);
 
@@ -325,14 +377,19 @@ export default function FormBuilder({ fields, onChange }: FormBuilderProps) {
             strategy={verticalListSortingStrategy}
           >
             <ul className="space-y-3" aria-label="Form fields">
-              {fields.map((field) => (
-                <SortableFieldRow
-                  key={field.id}
-                  field={field}
-                  onFieldChange={handleFieldChange}
-                  onDelete={handleDelete}
-                />
-              ))}
+              {fields
+                .filter((field) => !visibleFieldIds || visibleFieldIds.has(field.id))
+                .map((field) => (
+                  <SortableFieldRow
+                    key={field.id}
+                    field={field}
+                    isSelected={selectedFieldId === field.id}
+                    sourceInfo={fieldSourceMap[field.id]}
+                    onSelect={onSelectField}
+                    onFieldChange={handleFieldChange}
+                    onDelete={handleDelete}
+                  />
+                ))}
             </ul>
           </SortableContext>
         </DndContext>

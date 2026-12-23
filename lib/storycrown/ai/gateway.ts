@@ -328,8 +328,15 @@ function buildDocumentSystemPrompt(thresholds: ConfidenceThresholds): string {
     `- Assign confidence < ${thresholds.normalReviewMin.toFixed(2)} to any field whose type, options, or label is uncertain.`,
     `- Assign confidence <= ${thresholds.highRiskMax.toFixed(2)} to severely degraded, ambiguous, or illegible fields.`,
     '- Allowed fieldType values: short_text, long_text, number, currency, date, time, email, phone, url, checkbox, checkbox_group, radio, dropdown, multi_select, signature, file_upload, image, address, table, repeating_group, section_heading, instructions, calculated, hidden.',
-    '- For checkbox_group, radio, dropdown, and multi_select fields, list all visible options.',
-    '- When visible, include pageNumber (1-based), sourceText, and normalized boundingBox {x, y, width, height} in [0..1].',
+    '- Field-type accuracy rules:',
+    '  * Use `number` or `currency` ONLY for genuine numeric quantities, ages, counts, percentages, budgets, or monetary amounts.',
+    '  * Use `phone` for phone/mobile/WhatsApp numbers and `short_text` for IDs, passport numbers, postal/ZIP codes, or account/reference codes (never `number`, which strips leading zeros and symbols).',
+    '  * Use `date` for dates, birth dates, deadlines, and start/end dates.',
+    '  * Use `radio` for single-choice mutually exclusive options (e.g. Yes/No, Gender, Marital Status) and `checkbox_group` or `checkbox` for multi-select or consent tick boxes; always list every visible option.',
+    '  * Use `long_text` for multi-line answers, descriptions, summaries, objectives, comments, explanations, or narratives.',
+    '  * For every visible table, include it in `tables` with its title, pageNumber, and all column headers, AND extract fillable table entries in `fields` when respondents must enter values.',
+    '- Extract EVERY visible fillable field on EVERY supplied page in natural top-to-bottom reading order; do not skip later pages or bottom-of-page fields.',
+    '- Always include accurate 1-based pageNumber, concise sourceText, and normalized boundingBox {x, y, width, height} in [0..1] when visible.',
     '- If the input is not a form document or cannot be analyzed safely, do not invent fields.',
   ].join('\n');
 }

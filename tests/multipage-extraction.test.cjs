@@ -24,6 +24,7 @@ const { selectRankedGeminiModels } = require('../lib/storycrown/ai/adapters/gemi
 const { FormSchemaZod, buildResponseSchema } = require('../lib/validation.ts');
 const { normalizeResponsePayload } = require('../lib/response-data.ts');
 const { formatCsv } = require('../lib/csv.ts');
+const { formatResponsesPdf, formatResponsesDocx } = require('../lib/response-export.ts');
 
 /**
  * Generate a real multi-page PDF (native text or rasterized scanned-image pages)
@@ -265,12 +266,24 @@ test('extracts 1, 2, 3, 5, 10, and 30-page PDFs end-to-end with tables, repeated
     assert.equal(outcome.job.normalizationSummary.extractionMode, tc.expectedMode);
     assert.equal(aiCallCount, tc.expectedBatches, `${tc.pages}-page PDF should execute ${tc.expectedBatches} batch(es)`);
     assert.equal(outcome.document.document.pageCount, tc.pages);
-    // Every page had 2 distinct fields (including repeated "Full Name" across distinct pages -> MUST be preserved!)
-    assert.equal(outcome.document.fields.length, tc.pages * 2);
+    // Every page had 2 distinct fields (including repeated "Full Name" across distinct pages)
+    // PLUS each batch had a 3-column table ('Item', 'Quantity', 'Amount') that Phase 3 now
+    // preserves as properly typed fields instead of silently dropping!
+    const expectedFieldCount = tc.pages * 2 + tc.expectedBatches * 3;
+    assert.equal(outcome.document.fields.length, expectedFieldCount);
     assert.equal(outcome.document.sections.length, tc.pages);
     assert.equal(outcome.document.tables.length, tc.expectedBatches);
-    assert.equal(outcome.document.fields[outcome.document.fields.length - 1].source.pageNumber, tc.pages);
-    assert.ok(savedDraft && savedDraft.fields.length === tc.pages * 2);
+    assert.ok(
+      outcome.document.fields.some((f) => f.source && f.source.pageNumber === tc.pages),
+      'final page fields must be preserved',
+    );
+    assert.ok(savedDraft && savedDraft.fields.length === expectedFieldCount);
+    assert.ok(
+      outcome.job.resultMetadata.canonicalReview &&
+        outcome.job.resultMetadata.canonicalReview.totalPages === tc.pages &&
+        outcome.job.resultMetadata.canonicalReview.fields.length === expectedFieldCount,
+      'canonicalReview provenance snapshot must preserve every page and field for side-by-side review',
+    );
 
     // On the 5-page PDF, verify full review/save -> public submission -> recorded response -> CSV export chain
     if (tc.pages === 5) {
@@ -290,13 +303,27 @@ test('extracts 1, 2, 3, 5, 10, and 30-page PDFs end-to-end with tables, repeated
         FormSchemaZod.safeParse({ title: savedDraft.title, description: savedDraft.description, fields: reviewFields }).success,
         true,
       );
-      const submission = Object.fromEntries(reviewFields.map((f, i) => [f.id, `Answer ${i + 1}`]));
+      const submission = Object.fromEntries(
+        reviewFields.map((f, i) => [
+          f.id,
+          f.fieldType === 'number'
+            ? (i + 1) * 10
+            : f.fieldType === 'date'
+              ? '2026-12-23'
+              : `Answer ${i + 1}`,
+        ]),
+      );
       const validatedSubmission = buildResponseSchema(reviewFields).parse(submission);
       const storedPayload = normalizeResponsePayload(validatedSubmission, reviewFields);
-      const csv = formatCsv(reviewFields, [
+      const mockResponses = [
         { id: 'resp-1', formId, submittedAt: '2026-12-22T17:00:00.000Z', payload: storedPayload },
-      ]);
+      ];
+      const csv = formatCsv(reviewFields, mockResponses);
       assert.ok(csv.includes('Answer 10'), 'CSV must preserve all 5-page answers');
+      const pdf = formatResponsesPdf(savedDraft.title, reviewFields, mockResponses);
+      assert.equal(pdf.slice(0, 5).toString('ascii'), '%PDF-');
+      const docx = formatResponsesDocx(savedDraft.title, reviewFields, mockResponses);
+      assert.equal(docx.slice(0, 2).toString('ascii'), 'PK');
     }
   }
 });
@@ -587,14 +614,15 @@ test('falls back cleanly to native PDF page-scoped extraction when rasterizer fa
       pdfBatchRenderer: brokenRenderer,
     });
 
+    const expectedFieldsWithTables = pageCount * 2 + Math.ceil(pageCount / 2) * 3;
     const outcome = await runner.executeJob(job.id);
     assert.equal(outcome.job.status, 'awaiting_review');
     assert.equal(outcome.job.progress, 100);
     assert.equal(outcome.document.document.pageCount, pageCount);
-    assert.equal(outcome.document.fields.length, pageCount * 2);
+    assert.equal(outcome.document.fields.length, expectedFieldsWithTables);
     assert.ok(seenMimes.every((m) => m === 'application/pdf'));
     assert.equal(seenPrompts.length, Math.ceil(pageCount / 2));
-    assert.ok(savedDraft && savedDraft.fields.length === pageCount * 2);
+    assert.ok(savedDraft && savedDraft.fields.length === expectedFieldsWithTables);
   }
 });
 
