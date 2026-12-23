@@ -817,9 +817,12 @@ export class StoryCrownAiGateway {
 
     const hint = input.hintLanguage ? ` Document language hint: ${input.hintLanguage}.` : '';
     const pageCount = Math.max(1, input.pageCount ?? context.pageCount ?? input.files.length);
+    const hasNativePdf = input.files.some((f) => f.mimeType === 'application/pdf');
     const pageScopeHint =
       input.pageNumbers && input.pageNumbers.length > 0
-        ? ` The provided images correspond to original document page(s): ${input.pageNumbers.join(', ')}. Use these exact 1-based pageNumber values for sections, fields, and tables.`
+        ? hasNativePdf
+          ? ` Extract ONLY the sections, fields, and tables appearing on original document page(s): ${input.pageNumbers.join(', ')}. Ignore all other pages in the PDF and use these exact 1-based pageNumber values.`
+          : ` The provided images correspond to original document page(s): ${input.pageNumbers.join(', ')}. Use these exact 1-based pageNumber values for sections, fields, and tables.`
         : '';
 
     return this.executeCapability<Paper2FlowDocumentV1>({

@@ -8,9 +8,11 @@ const { PDFDocument, createCanvas } = require('@napi-rs/canvas');
 const {
   planDocumentBatches,
   renderPdfPageBatchToImages,
+  materializeBatchAiParts,
   mergeBatchCanonicalDocuments,
   shouldUseBatchExtraction,
 } = require('../lib/paper2flow/ingestion/multipage.ts');
+const { loadPdfJs } = require('../lib/paper2flow/ingestion/pdfjs-loader.ts');
 const { normalizeDocumentFiles } = require('../lib/paper2flow/ingestion/normalize.ts');
 const { computeSha256Hex } = require('../lib/paper2flow/ingestion/validation.ts');
 const { InMemoryDocumentJobStore } = require('../lib/paper2flow/jobs/store.ts');
@@ -463,4 +465,190 @@ test('resumes multi-page retry from failed batch without reprocessing already-co
   assert.equal(recovered.job.status, 'awaiting_review');
   assert.equal(recovered.document.fields.length, 10);
   assert.deepEqual(processedPageBatches, ['1,2', '3,4', '5', '5']);
+});
+
+test('loads pdfjs worker in-process on globalThis and renders concurrent 4-page and 5-page scanned PDF batches', async () => {
+  const pdfjs = await loadPdfJs();
+  assert.ok(pdfjs && typeof pdfjs.getDocument === 'function');
+  assert.ok(
+    globalThis.pdfjsWorker && typeof globalThis.pdfjsWorker.WorkerMessageHandler === 'function',
+    'globalThis.pdfjsWorker.WorkerMessageHandler must be pre-registered for serverless zero-filesystem worker execution',
+  );
+
+  const scanned4 = buildRealPdf(4, { scanned: true });
+  const scanned5 = buildRealPdf(5, { scanned: true });
+
+  // Exercise concurrent batch rendering (mirrors runner DEFAULT_BATCH_CONCURRENCY = 2)
+  const [b0, b1, b5] = await Promise.all([
+    renderPdfPageBatchToImages(scanned4, [1, 2]),
+    renderPdfPageBatchToImages(scanned4, [3, 4]),
+    renderPdfPageBatchToImages(scanned5, [5]),
+  ]);
+
+  assert.equal(b0.length, 2);
+  assert.equal(b1.length, 2);
+  assert.equal(b5.length, 1);
+  for (const part of [...b0, ...b1, ...b5]) {
+    assert.equal(part.mimeType, 'image/jpeg');
+    assert.equal(part.bytes[0], 0xff);
+    assert.equal(part.bytes[1], 0xd8);
+    assert.ok(part.bytes.byteLength > 1000);
+  }
+});
+
+test('falls back cleanly to native PDF page-scoped extraction when rasterizer fails on 4-page and 5-page scanned PDFs', async () => {
+  for (const pageCount of [4, 5]) {
+    const pdfBytes = buildRealPdf(pageCount, { scanned: true });
+    const bundle = await normalizeDocumentFiles([
+      {
+        bytes: pdfBytes,
+        mimeType: 'application/pdf',
+        filename: `scanned-${pageCount}p.pdf`,
+        sha256: computeSha256Hex(pdfBytes),
+      },
+    ]);
+    assert.equal(bundle.totalPages, pageCount);
+
+    const plans = planDocumentBatches(bundle);
+    const brokenRenderer = async () => {
+      throw new Error('Setting up fake worker failed: Cannot find module pdf.worker.mjs');
+    };
+
+    // Unit-check materializeBatchAiParts fallback directly
+    const fallbackParts = await materializeBatchAiParts(bundle, plans[0], brokenRenderer);
+    assert.equal(fallbackParts.length, 1);
+    assert.equal(fallbackParts[0].mimeType, 'application/pdf');
+    assert.equal(fallbackParts[0].bytes.byteLength, pdfBytes.byteLength);
+
+    // Full end-to-end runner test with failing rasterizer -> must succeed via native PDF page-scoped fallback
+    const store = new InMemoryDocumentJobStore();
+    const formId = `00000000-0000-4000-8000-00000000040${pageCount}`;
+    await store.saveSourceDocuments([
+      {
+        formId,
+        ownerId: 'owner-1',
+        fileIndex: 0,
+        storagePath: `owner-1/${formId}/files/0-scanned-${pageCount}p.pdf`,
+        originalFilename: `scanned-${pageCount}p.pdf`,
+        mimeType: 'application/pdf',
+        byteSize: pdfBytes.byteLength,
+        sha256: computeSha256Hex(pdfBytes),
+        pageCount,
+        documentKind: null,
+        scanStatus: 'clean',
+        duplicateOfId: null,
+        expiresAt: null,
+      },
+    ]);
+
+    const { job } = await store.createOrGetJob({
+      formId,
+      ownerId: 'owner-1',
+      idempotencyKey: `form:${formId}`,
+    });
+
+    const seenPrompts = [];
+    const seenMimes = [];
+    const adapter = {
+      id: 'gemini',
+      isConfigured: () => true,
+      defaultModelFor: () => 'gemini-3.7-flash',
+      async executeJsonTask(req) {
+        seenPrompts.push(req.userPrompt);
+        seenMimes.push(req.files[0].mimeType);
+        const m = req.userPrompt.match(/page\(s\): ([0-9, ]+)\./);
+        assert.ok(m, 'native PDF fallback prompt must specify exact page numbers');
+        assert.ok(req.userPrompt.includes('Ignore all other pages in the PDF'));
+        const pageNums = m[1].split(',').map((s) => Number(s.trim()));
+        return {
+          rawText: makeBatchExtractionJson(pageNums, true),
+          usage: { inputTokens: 1100, outputTokens: 320, totalTokens: 1420, estimated: false },
+          provider: 'gemini',
+          model: 'gemini-3.7-flash',
+        };
+      },
+    };
+
+    const gateway = new StoryCrownAiGateway({
+      adapters: [adapter],
+      telemetryStore: new InMemoryAiTelemetryStore(),
+    });
+
+    let savedDraft = null;
+    const runner = new DocumentJobRunner({
+      jobStore: store,
+      aiGateway: gateway,
+      downloader: { async download() { return pdfBytes; } },
+      formBridge: {
+        async getFormSource() { return null; },
+        async saveExtractedDraft(_id, draft) { savedDraft = draft; },
+        async markFormStatus() {},
+      },
+      pdfBatchRenderer: brokenRenderer,
+    });
+
+    const outcome = await runner.executeJob(job.id);
+    assert.equal(outcome.job.status, 'awaiting_review');
+    assert.equal(outcome.job.progress, 100);
+    assert.equal(outcome.document.document.pageCount, pageCount);
+    assert.equal(outcome.document.fields.length, pageCount * 2);
+    assert.ok(seenMimes.every((m) => m === 'application/pdf'));
+    assert.equal(seenPrompts.length, Math.ceil(pageCount / 2));
+    assert.ok(savedDraft && savedDraft.fields.length === pageCount * 2);
+  }
+});
+
+test('records sanitized non-secret diagnostic metadata on unexpected INTERNAL_ERROR', async () => {
+  const pdf1 = buildRealPdf(1, { scanned: false });
+  const store = new InMemoryDocumentJobStore();
+  const formId = '00000000-0000-4000-8000-000000000555';
+  await store.saveSourceDocuments([
+    {
+      formId,
+      ownerId: 'owner-1',
+      fileIndex: 0,
+      storagePath: `owner-1/${formId}/files/0-one.pdf`,
+      originalFilename: 'one.pdf',
+      mimeType: 'application/pdf',
+      byteSize: pdf1.byteLength,
+      sha256: computeSha256Hex(pdf1),
+      pageCount: 1,
+      documentKind: null,
+      scanStatus: 'clean',
+      duplicateOfId: null,
+      expiresAt: null,
+    },
+  ]);
+  const { job } = await store.createOrGetJob({
+    formId,
+    ownerId: 'owner-1',
+    idempotencyKey: `form:${formId}`,
+  });
+
+  const runner = new DocumentJobRunner({
+    jobStore: store,
+    aiGateway: {
+      async extractDocument() {
+        const err = new TypeError('Unexpected failure in /var/task/node_modules/foo.js with key=AIzaSySecret1234567890');
+        throw err;
+      },
+    },
+    downloader: { async download() { return pdf1; } },
+    formBridge: {
+      async getFormSource() { return null; },
+      async saveExtractedDraft() {},
+      async markFormStatus() {},
+    },
+  });
+
+  await assert.rejects(() => runner.executeJob(job.id));
+  const failed = await store.getJobById(job.id);
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.errorCategory, 'INTERNAL_ERROR');
+  assert.equal(failed.canRetry, true);
+  assert.ok(failed.resultMetadata && failed.resultMetadata.lastErrorDiagnostic);
+  const diag = failed.resultMetadata.lastErrorDiagnostic;
+  assert.equal(diag.errorName, 'TypeError');
+  assert.ok(!String(diag.messageSnippet).includes('AIzaSySecret'), 'must redact secrets from diagnostics');
+  assert.ok(!String(diag.messageSnippet).includes('/var/task/'), 'must redact host filesystem paths');
 });

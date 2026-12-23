@@ -112,6 +112,27 @@ function mimeFromStoragePath(storagePath: string): AllowedUploadMimeType {
   }
 }
 
+function sanitizeInternalErrorDiagnostic(error: unknown): Record<string, unknown> {
+  if (!(error instanceof Error)) {
+    return { errorName: 'NonErrorThrow' };
+  }
+  const errWithCode = error as Error & { code?: unknown };
+  const rawMsg = typeof error.message === 'string' ? error.message : '';
+  // Redact potential credentials, tokens, query params, and host filesystem prefixes
+  const sanitizedMsg = rawMsg
+    .replace(/(AIza[0-9A-Za-z_-]{10,}|sk-[0-9A-Za-z_-]{10,}|Bearer\s+[0-9A-Za-z._-]+|key=[^&\s]+)/gi, '[REDACTED]')
+    .replace(/([A-Za-z]:\\[^\s'"]+\\|\/(?:var|home|Users|tmp)\/[^\s'"]+\/)/g, '.../')
+    .slice(0, 180);
+
+  return {
+    errorName: error.name || 'Error',
+    ...(typeof errWithCode.code === 'string' || typeof errWithCode.code === 'number'
+      ? { errorCode: String(errWithCode.code) }
+      : {}),
+    ...(sanitizedMsg ? { messageSnippet: sanitizedMsg } : {}),
+  };
+}
+
 function classifyFailure(error: unknown): {
   category: string;
   userMessage: string;
@@ -152,10 +173,13 @@ function classifyFailure(error: unknown): {
       retryable: true,
     };
   }
+  const diagnostic = sanitizeInternalErrorDiagnostic(error);
+  console.error('DocumentJobRunner internal error:', diagnostic);
   return {
     category: 'INTERNAL_ERROR',
     userMessage: 'Document processing failed unexpectedly. Please retry or upload the document again.',
     retryable: true,
+    diagnostic,
   };
 }
 

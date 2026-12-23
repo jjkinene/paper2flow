@@ -31,6 +31,7 @@ import {
 } from '@/lib/paper2flow/schema/v1';
 import type { AiFilePart } from '@/lib/storycrown/ai/types';
 import type { NormalizedDocumentBundle, NormalizedFile } from './normalize';
+import { openPdfDocument } from './pdfjs-loader';
 
 export const DEFAULT_PAGES_PER_BATCH = 2;
 const SINGLE_SHOT_MAX_PAGES = 2;
@@ -38,6 +39,7 @@ const SINGLE_SHOT_MAX_BYTES = 2 * 1024 * 1024; // 2 MB
 const HEAVY_PAGE_BYTES_THRESHOLD = 1_200_000; // > 1.2 MB/page -> 1 page per batch
 const MAX_RENDERED_PAGE_EDGE_PX = 1800;
 const PDF_RENDER_DPI = 144; // 2.0x PDF user units
+const NATIVE_PDF_FALLBACK_MAX_BYTES = 10 * 1024 * 1024; // 10 MB safe inline PDF fallback limit
 
 export interface ExtractionBatchPlan {
   batchIndex: number;
@@ -132,12 +134,7 @@ export async function renderPdfPageBatchToImages(
   localPageNumbers: readonly number[],
 ): Promise<AiFilePart[]> {
   const { createCanvas } = await import('@napi-rs/canvas');
-  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
-
-  const loadingTask = pdfjs.getDocument({
-    data: new Uint8Array(pdfBytes),
-    verbosity: 0,
-  });
+  const loadingTask = await openPdfDocument(pdfBytes);
 
   const pdf = await loadingTask.promise;
   const parts: AiFilePart[] = [];
@@ -217,7 +214,34 @@ export async function materializeBatchAiParts(
   if (!file) {
     throw new Error(`Missing normalized PDF file index ${plan.sourceFileIndex} for batch ${plan.batchKey}`);
   }
-  return pdfRenderer(file, plan.localPdfPages ?? [1]);
+
+  try {
+    const renderedParts = await pdfRenderer(file, plan.localPdfPages ?? [1]);
+    if (renderedParts.length > 0) {
+      return renderedParts;
+    }
+    throw new Error(`PDF batch renderer produced 0 pages for batch ${plan.batchKey}`);
+  } catch (renderError) {
+    // Resilience fallback: if rasterization fails on an unusual PDF or serverless
+    // codec/font edge case, send the native PDF directly for page-scoped extraction
+    // instead of crashing the job with INTERNAL_ERROR.
+    if (file.bytes.byteLength <= NATIVE_PDF_FALLBACK_MAX_BYTES) {
+      console.warn('PDF batch rasterization failed; falling back to native PDF page-scoped extraction', {
+        batchKey: plan.batchKey,
+        pageNumbers: plan.pageNumbers,
+        byteLength: file.bytes.byteLength,
+        errorName: renderError instanceof Error ? renderError.name : 'UnknownError',
+      });
+      return [
+        {
+          bytes: file.bytes,
+          mimeType: 'application/pdf',
+          filename: file.filename,
+        },
+      ];
+    }
+    throw renderError;
+  }
 }
 
 // ---------------------------------------------------------------------------

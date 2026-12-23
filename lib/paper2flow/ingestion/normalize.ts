@@ -19,6 +19,7 @@ import {
   type AllowedUploadMimeType,
   type IngestionLimits,
 } from './validation';
+import { openPdfDocument } from './pdfjs-loader';
 
 export type DocumentKind = 'native_pdf' | 'scanned_pdf' | 'photograph' | 'multi_file';
 
@@ -130,11 +131,7 @@ export interface PdfInspectionResult {
  */
 export async function inspectPdfStructure(bytes: Uint8Array): Promise<PdfInspectionResult> {
   try {
-    const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
-    const loadingTask = pdfjs.getDocument({
-      data: new Uint8Array(bytes),
-      verbosity: 0,
-    });
+    const loadingTask = await openPdfDocument(bytes);
     const pdf = await loadingTask.promise;
     try {
       const pageCount = Math.max(1, pdf.numPages);
